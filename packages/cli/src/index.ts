@@ -1,5 +1,5 @@
 // pibrowser-cli: the external Agent entry point into PI 浏览器 (ADR 0028). JavaScript goes in
-// on stdin, one JSON frame stream goes over a token-gated unix socket, JSON comes out on stdout.
+// on stdin, one JSON frame stream goes over a token-gated local IPC channel, JSON comes out on stdout.
 // The CLI owns argument parsing, the endpoint discovery, the framing and the exit codes; every
 // browser task runs in the browser's own task runtime — identical permissions to panel tasks.
 
@@ -27,6 +27,9 @@ import { installSkill, skillVersion, uninstallSkill } from "./skill-install.js";
 
 /** Default user data directory: the same userData path Electron derives from the app name. */
 export function defaultUserData(): string {
+  if (process.platform === "win32") {
+    return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "PI 浏览器");
+  }
   return join(homedir(), "Library", "Application Support", "PI 浏览器");
 }
 
@@ -35,7 +38,7 @@ export interface CliOptions {
   stdin: NodeJS.ReadableStream;
   stdout: NodeJS.WritableStream;
   stderr: NodeJS.WritableStream;
-  /** Unix socket address override (tests); read from endpoint.json when absent. */
+  /** Local IPC address override (tests); read from endpoint.json when absent. */
   address?: string;
   /** Token override (tests); read from endpoint.json when absent. */
   token?: string;
@@ -245,7 +248,7 @@ export function runCommand(
 export function loadEndpoint(userData: string, overrides: Pick<CliOptions, "address" | "token">): CliEndpoint {
   // Test seams with a full endpoint bypass discovery entirely.
   if (overrides.address && overrides.token) {
-    return { address: overrides.address, token: overrides.token, browserPid: 0, generation: "", transport: "unix_socket", version: ENDPOINT_VERSION };
+    return { address: overrides.address, token: overrides.token, browserPid: 0, generation: "", transport: process.platform === "win32" ? "named_pipe" : "unix_socket", version: ENDPOINT_VERSION };
   }
   let endpoint: CliEndpoint;
   try {
@@ -366,7 +369,7 @@ async function ensureRunning(parsed: ParsedCommand, options: CliOptions): Promis
   // A stale endpoint file left by a dead browser counts as absent; only a live browser pid is ready.
   const liveEndpoint = (): CliEndpoint | null => {
     if (options.address && options.token) {
-      return { address: options.address, token: options.token, browserPid: 0, generation: "", transport: "unix_socket", version: ENDPOINT_VERSION };
+      return { address: options.address, token: options.token, browserPid: 0, generation: "", transport: process.platform === "win32" ? "named_pipe" : "unix_socket", version: ENDPOINT_VERSION };
     }
     let endpoint: CliEndpoint;
     try {

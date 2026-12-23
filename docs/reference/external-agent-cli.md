@@ -4,8 +4,8 @@
 
 ## 通道与凭据
 
-- PI 浏览器主进程启动时创建随机 unix socket（macOS；Windows 期为 named pipe）与每次启动新生成的 token。
-- 端点元数据写用户数据目录 `LocalAgent/endpoint.json`（`0600`，每次启动轮换）：
+- PI 浏览器主进程启动时创建随机 Unix socket（macOS）或命名管道（Windows，`transport` 为 `named_pipe`）与每次启动新生成的 token。
+- 端点元数据写用户数据目录 `LocalAgent/endpoint.json`（POSIX 权限为 `0600`，Windows 继承用户配置目录权限，每次启动轮换）：
 
 ```json
 {
@@ -83,15 +83,24 @@
 ## 安装与启动器
 
 - `apps/desktop` 构建时由 `scripts/build-cli.mjs` 把 CLI 入口与 `skill/` 打成 `out/cli/pibrowser-cli.js` 与 `out/skill/`（打包后在 `Resources/cli/` 与 `Resources/skill/`）。
-- 开关打开时（启动及每次保存设置）主进程把 `~/.local/bin/pibrowser-cli` 写成一个可执行 shell 启动器：用 Electron 的 Node 模式（`ELECTRON_RUN_AS_NODE=1`）运行应用自带的 CLI 产物，因此不需要系统 Node，也不依赖 `~/.local/bin` 在 PATH 中；启动器同时导出 `PI_BROWSER_APP_EXECUTABLE`（开发态另导出 `PI_BROWSER_APP_PATH`），供 `ensure-running` 在浏览器未运行时拉起应用。内容未变时不重写，带托管标记的文件不会被同名用户文件覆盖。
+- 开关打开时（启动及每次保存设置）主进程在 `~/.local/bin` 写入 `pibrowser-cli`（Windows 为 `pibrowser-cli.cmd`）：用 Electron 的 Node 模式（`ELECTRON_RUN_AS_NODE=1`）运行应用自带的 CLI 产物，因此不需要系统 Node，也不依赖 `~/.local/bin` 在 PATH 中；启动器同时导出 `PI_BROWSER_APP_EXECUTABLE`（开发态另导出 `PI_BROWSER_APP_PATH`），供 `ensure-running` 在浏览器未运行时拉起应用。内容未变时不重写，不会覆盖缺少托管标记的同名文件。
 - 设置页「外部 Agent 命令行」开关下方显示启动器路径、是否已安装及验证命令（`"<路径>" --help`）。`PI_BROWSER_CLI_BIN_DIR` 可覆盖安装目录（测试用）。
 - 开关状态写入 `<userData>/LocalAgent/control-plane.json`（`enabled` / `browserPid`），浏览器退出时删除，供 CLI 区分「浏览器未运行」「开关关闭」与「已开启但未发布端点」。
+
+Windows 版默认从 `%APPDATA%\PI 浏览器` 读取配置，`PI_BROWSER_USER_DATA` 可覆盖此路径。在 PowerShell 中验证连接并按需安装 Skill。
+
+```powershell
+$cli = "$HOME\.local\bin\pibrowser-cli.cmd"
+& $cli --help
+& $cli ensure-running
+& $cli diagnose
+& $cli skill install
+```
 
 ## 已知限制（一期）
 
 - `diagnose` 的 `tasks` 字段为已开 CLI 任务名数组，尚未提供 owned/claimed/idle 细分；`--task` 参数当前忽略。
 - `finish` 只有释放语义：丢弃场景（是否关任务页、清回执）从未定案，`--discard` 标志已于 2026-12-20 删除（协议从未实现过它，无用户依赖）。`nodejs --claim` 在开新任务时忽略（认领统一走脚本内 `claimTab`）。
-- 启动器目前是 POSIX shell 脚本（macOS 先行）；Windows 尚未实现对应 `.cmd` 启动器。
 
 ## Skill 包（`~/.agents/skills/pibrowser`）
 

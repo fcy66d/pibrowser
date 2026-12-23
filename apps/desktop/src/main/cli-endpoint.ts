@@ -27,7 +27,7 @@ export interface CliEndpoint {
   browserPid: number;
   generation: string;
   token: string;
-  transport: "unix_socket";
+  transport: "unix_socket" | "named_pipe";
   version: number;
 }
 
@@ -37,14 +37,14 @@ export function createRuntimeDir(): { dir: string; remove: () => void } {
   return { dir, remove: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-/** Writes endpoint.json (0600) with the given socket address and a fresh token. */
+/** Writes endpoint.json (0600 on POSIX, inherited profile ACL on Windows) with the given socket address and a fresh token. */
 export function writeEndpoint(userData: string, address: string, browserPid: number): CliEndpoint {
   const endpoint: CliEndpoint = {
     address,
     browserPid,
     generation: randomUUID().replace(/-/g, ""),
     token: randomBytes(32).toString("base64url"),
-    transport: "unix_socket",
+    transport: process.platform === "win32" ? "named_pipe" : "unix_socket",
     version: ENDPOINT_VERSION,
   };
   const dir = join(userData, ENDPOINT_DIR);

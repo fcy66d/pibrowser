@@ -1,9 +1,10 @@
-// External Agent CLI control plane (ADR 0028): one unix socket per app lifetime, token-gated,
+// External Agent CLI control plane (ADR 0028): one local IPC endpoint per app lifetime, token-gated,
 // newline-delimited JSON frames. The service only authenticates, frames and routes — every
 // browser task is answered by a delegate the owner injects, keeping the main process a thin
 // orchestrator. No business logic lives here.
 
 import { timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { CliFrame } from "@pibrowser/agent-core/cli";
@@ -61,9 +62,9 @@ export class CliService {
   }
 
   private async listen(): Promise<void> {
-    const runtimeDir = createRuntimeDir();
+    const runtimeDir = process.platform === "win32" ? undefined : createRuntimeDir();
     this.runtimeDir = runtimeDir;
-    const socketPath = join(runtimeDir.dir, "runtime.sock");
+    const socketPath = runtimeDir ? join(runtimeDir.dir, "runtime.sock") : "\\\\.\\pipe\\pibrowser-" + randomUUID();
     const server = createServer((socket) => this.accept(socket));
     this.server = server;
     try {

@@ -1,7 +1,7 @@
 ---
 name: pibrowser
 description: Drive PI 浏览器 (a real Chromium browser with the user's logins) from any agent that can run shell commands. Use it when the user asks to browse, read, fill, scrape or automate web pages with their existing sessions — the CLI takes whole Playwright JavaScript programs on stdin and returns JSON receipts.
-version: 0.1.9
+version: 0.1.10
 ---
 
 # PI 浏览器 CLI
@@ -14,6 +14,15 @@ every run has exactly the permissions of the app's own local tasks.
 
 Use the installed launcher: `~/.local/bin` is often not on `PATH`. If its directory is on `PATH`,
 `pibrowser-cli` is equivalent.
+
+On Windows use PowerShell. The launcher is `$HOME\.local\bin\pibrowser-cli.cmd`.
+Set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` before piping non-ASCII JavaScript in Windows PowerShell.
+
+```powershell
+$cli = "$HOME\.local\bin\pibrowser-cli.cmd"
+& $cli ensure-running
+& $cli diagnose
+```
 
 ```bash
 pibrowser_cli="$HOME/.local/bin/pibrowser-cli"

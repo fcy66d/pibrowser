@@ -109,3 +109,8 @@
 ### 结项回写
 
 `ARCHITECTURE.md`（Layout/边界表/Commands）、`docs/adr/0028`（更新记录两行）、PRD §10 第 52 项、`docs/reference/external-agent-cli.md`（验证入口）均已同步。
+
+## Windows 接入验证
+
+- 目标：补齐 Windows 的启动器、用户数据目录与命名管道，保留现有开关、鉴权与任务边界。
+- 验收：在临时配置目录验证启动器、连接、请求和关闭清理，并回归现有 CLI 测试。

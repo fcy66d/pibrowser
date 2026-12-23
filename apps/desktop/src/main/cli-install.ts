@@ -7,8 +7,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const CLI_BIN_NAME = "pibrowser-cli";
-export const CLI_MARKER = "# Managed by PI 浏览器 (pibrowser): rewritten on app launch; do not edit.";
+const windows = process.platform === "win32";
+export const CLI_BIN_NAME = windows ? "pibrowser-cli.cmd" : "pibrowser-cli";
+export const CLI_MARKER = windows ? "rem Managed by pibrowser (Windows CLI)" : "# Managed by PI 浏览器 (pibrowser): rewritten on app launch; do not edit.";
 
 export interface CliLauncherOptions {
   /** Electron executable that runs the CLI entry in Node mode. */
@@ -42,6 +43,25 @@ function shellQuote(value: string): string {
 
 /** Shell script content of the launcher; it exports the app target so `pibrowser-cli ensure-running` can start it. */
 export function launcherScript(executable: string, entry: string, appPath?: string): string {
+  if (windows) {
+    // cmd expands % even inside quotes. Keep ! literal, including in installation paths.
+    const escapePath = (path: string) => path.replaceAll("%", "%%");
+    return [
+      "@echo off",
+      CLI_MARKER,
+      "setlocal DisableDelayedExpansion",
+      'for /f "tokens=2 delims=:" %%i in (\'chcp\') do set "PI_OLD_CP=%%i"',
+      "chcp 65001 >nul",
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      'set "PI_BROWSER_APP_EXECUTABLE=' + escapePath(executable) + '"',
+      'set "PI_BROWSER_APP_PATH=' + escapePath(appPath ?? "") + '"',
+      '"%PI_BROWSER_APP_EXECUTABLE%" "' + escapePath(entry) + '" %*',
+      'set "PI_EXIT=%errorlevel%"',
+      "if defined PI_OLD_CP chcp %PI_OLD_CP% >nul",
+      "exit /b %PI_EXIT%",
+      "",
+    ].join("\r\n");
+  }
   const env = [
     "ELECTRON_RUN_AS_NODE=1",
     `PI_BROWSER_APP_EXECUTABLE=${shellQuote(executable)}`,
@@ -69,7 +89,6 @@ export function cliLauncherStatus(binDir = cliBinDir()): CliLauncherStatus {
 
 /** Installs or refreshes the launcher. Returns whether the file content changed. */
 export function installCliLauncher(options: CliLauncherOptions): { path: string; changed: boolean } {
-  if (process.platform === "win32") throw new Error("The pibrowser-cli launcher is not implemented on Windows yet.");
   const binDir = options.binDir ?? cliBinDir();
   const path = cliLauncherPath(binDir);
   const content = launcherScript(options.executable, options.entry, options.appPath);
@@ -77,12 +96,12 @@ export function installCliLauncher(options: CliLauncherOptions): { path: string;
     const existing = readFileSync(path, "utf8");
     if (!existing.includes(CLI_MARKER)) throw new Error(`${path} exists and is not managed by PI 浏览器; move it away before installing the CLI launcher.`);
     if (existing === content) {
-      if ((statSync(path).mode & 0o111) === 0) chmodSync(path, 0o755);
+      if (!windows && (statSync(path).mode & 0o111) === 0) chmodSync(path, 0o755);
       return { path, changed: false };
     }
   }
   mkdirSync(binDir, { recursive: true, mode: 0o755 });
   writeFileSync(path, content, { mode: 0o755 });
-  chmodSync(path, 0o755);
+  if (!windows) chmodSync(path, 0o755);
   return { path, changed: true };
 }

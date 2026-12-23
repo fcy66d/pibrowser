@@ -1,8 +1,8 @@
 // Real Electron shell + external Agent CLI control plane (ADR 0028): starts the app, connects
-// over the token-gated unix socket with the CLI's own framing, and drives the six commands
+// over the token-gated local IPC with the CLI's own framing, and drives the six commands
 // against a loopback fixture page — no model, no key.
 const assert = require("node:assert/strict");
-const { execFile, spawnSync } = require("node:child_process");
+const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { createServer } = require("node:http");
 const { connect } = require("node:net");
@@ -119,20 +119,26 @@ async function main() {
   assert.equal(cliSwitch(), true);
   const endpoint = JSON.parse(readFileSync(endpointFile, "utf8"));
   assert.notEqual(endpoint.generation, initial.generation);
-  assert.equal(endpoint.transport, "unix_socket");
+  const windows = process.platform === "win32";
+  assert.equal(endpoint.transport, windows ? "named_pipe" : "unix_socket");
   assert.ok(endpoint.token.length > 20);
   assert.equal(endpoint.browserPid, process.pid);
 
   // 0. the app-managed launcher is installed and runs the bundled CLI with Electron in Node mode.
-  const launcher = join(profile, "bin", "pibrowser-cli");
+  const launcher = join(profile, "bin", windows ? "pibrowser-cli.cmd" : "pibrowser-cli");
   await waitFor("CLI launcher installed", () => existsSync(launcher));
-  const help = spawnSync(launcher, ["--help"], { encoding: "utf8" });
-  assert.equal(help.status, 0, help.stderr);
+  const runLauncher = (command) => {
+    const env = { ...process.env, PI_BROWSER_USER_DATA: profile };
+    return windows
+      ? execFileAsync("cmd.exe", ["/d", "/s", "/c", '""' + launcher + '" ' + command + '"'], { encoding: "utf8", env, windowsVerbatimArguments: true })
+      : execFileAsync(launcher, [command], { encoding: "utf8", env });
+  };
+  const help = await runLauncher("--help");
   assert.match(help.stdout, /usage: pibrowser-cli/);
   // Async: the browser is this process, so a blocking child wait would stall its control plane.
-  const viaLauncher = await execFileAsync(launcher, ["diagnose"], { encoding: "utf8", env: { ...process.env, PI_BROWSER_USER_DATA: profile } });
+  const viaLauncher = await runLauncher("diagnose");
   assert.ok(Array.isArray(JSON.parse(viaLauncher.stdout).tabs), viaLauncher.stdout.slice(0, 200));
-  const ensured = await execFileAsync(launcher, ["ensure-running"], { encoding: "utf8", env: { ...process.env, PI_BROWSER_USER_DATA: profile } });
+  const ensured = await runLauncher("ensure-running");
   assert.deepEqual(JSON.parse(ensured.stdout), { ready: true, started: false, browserPid: process.pid });
 
   // 1. diagnose: the tab list over the real window (about:home is the new-tab page).
@@ -312,7 +318,7 @@ async function main() {
   // Unknown tasks refuse with the business error, not a crash.
   await assert.rejects(() => cliCommand(endpoint, { type: "request", command: "resume", id: 9, task: "Nope" }), /No CLI task/);
 
-  console.log("PASS external agent CLI: endpoint.json + token-gated unix socket, diagnose/nodejs(run+mutate+idempotent replay)/resume/receipt/finish, hidden viewport, popup opener, artifacts, fetchPage, worker recovery, business refusals after finish");
+  console.log("PASS external agent CLI: endpoint.json + token-gated local IPC, diagnose/nodejs(run+mutate+idempotent replay)/resume/receipt/finish, hidden viewport, popup opener, artifacts, fetchPage, worker recovery, business refusals after finish");
 }
 
 main().then(() => 0, (error) => { console.error(error); return 1; }).then(async (code) => {

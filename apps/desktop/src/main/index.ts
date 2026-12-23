@@ -1939,7 +1939,7 @@ export class ShellApp {
 
   private cliInstallView(): AppSettingsView["externalAgentCliInstall"] {
     const { path, installed } = cliLauncherStatus();
-    return { path, installed, verifyCommand: `"${path}" --help` };
+    return { path, installed, verifyCommand: process.platform === "win32" ? `& '${path.replaceAll("'", "''")}' --help` : `"${path}" --help` };
   }
 
   /** Pushes committed preferences to workers. A refresh failure does not roll back the disk write. */

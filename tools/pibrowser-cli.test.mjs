@@ -2,6 +2,7 @@
 // against a real CliService. Run: pnpm test
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -13,9 +14,19 @@ import { Readable, Writable } from "node:stream";
 
 register("./ts-resolve.mjs", import.meta.url);
 
-const { cliMain, parseArgs } = await import("../packages/cli/src/index.ts");
+const { cliMain, defaultUserData, parseArgs } = await import("../packages/cli/src/index.ts");
 const { ENDPOINT_VERSION } = await import("../packages/agent-core/src/cli-protocol.ts");
 const { CliService } = await import("../apps/desktop/src/main/cli-service.ts");
+
+test("defaultUserData uses the Windows roaming profile", { skip: process.platform !== "win32" }, (t) => {
+  const saved = process.env.APPDATA;
+  t.after(() => {
+    if (saved === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = saved;
+  });
+  process.env.APPDATA = join(tmpdir(), "redirected profile");
+  assert.equal(defaultUserData(), join(process.env.APPDATA, "PI 浏览器"));
+});
 
 function streams() {
   const stdout = new Writable({ write(chunk, _enc, cb) { this.chunks ??= []; this.chunks.push(String(chunk)); cb(); } });
@@ -377,7 +388,7 @@ test("a wrong token yields CLI_UNAUTHORIZED and exit 2", async (t) => {
 
 function silentServer(t) {
   const fakeDir = mkdtempSync(join(tmpdir(), "pib-cli-silent-"));
-  const fakePath = join(fakeDir, "runtime.sock");
+  const fakePath = process.platform === "win32" ? "\\\\.\\pipe\\pibrowser-test-" + randomUUID() : join(fakeDir, "runtime.sock");
   const sockets = [];
   const server = createServer((client) => {
     sockets.push(client);
@@ -425,7 +436,7 @@ test("a timed-out nodejs command names the receipt command for the same request 
 test("a clean close before the response fails as CLI_TRANSPORT_ERROR, never a quiet exit 0", async (t) => {
   // A fake control plane: authenticates, then closes the connection on the request frame.
   const fakeDir = mkdtempSync(join(tmpdir(), "pib-cli-close-"));
-  const fakePath = join(fakeDir, "runtime.sock");
+  const fakePath = process.platform === "win32" ? "\\\\.\\pipe\\pibrowser-test-" + randomUUID() : join(fakeDir, "runtime.sock");
   const proxy = createServer((client) => {
     client.on("data", (chunk) => {
       const first = chunk.toString().split("\n")[0];

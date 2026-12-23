@@ -1,5 +1,5 @@
 // Control-plane tests for the external Agent CLI socket (ADR 0028): token gating, frame
-// validation and delegate routing, over a real unix socket in a temp directory.
+// validation and delegate routing, over a local socket or named pipe.
 // Run: pnpm test
 
 import assert from "node:assert/strict";
@@ -84,11 +84,12 @@ async function startedService(t) {
 test("start writes endpoint.json (0600) with the socket address and a token", async (t) => {
   const { service, userData } = await startedService(t);
   const endpoint = readEndpoint(userData);
-  assert.equal(endpoint.transport, "unix_socket");
-  assert.ok(endpoint.address.startsWith("/"), "unix socket path");
+  assert.equal(endpoint.transport, process.platform === "win32" ? "named_pipe" : "unix_socket");
+  if (process.platform === "win32") assert.ok(endpoint.address.startsWith("\\\\.\\pipe\\pibrowser-"));
+  else assert.ok(endpoint.address.startsWith("/"), "unix socket path");
   assert.equal(endpoint.browserPid, process.pid);
   assert.ok(endpoint.token.length > 20, "random token");
-  assert.equal(statSync(service.endpointFile).mode & 0o777, 0o600, "endpoint file is owner-only");
+  if (process.platform !== "win32") assert.equal(statSync(service.endpointFile).mode & 0o777, 0o600, "endpoint file is owner-only");
 });
 
 test("requests before hello are refused, a wrong token is refused, the right token passes", async (t) => {
@@ -327,7 +328,7 @@ test("a start that fails leaves nothing half-started, so a retry can succeed", a
   await assert.rejects(() => service.start());
   rmSync(blocker, { force: true });
   await service.start();
-  assert.equal(readEndpoint(userData).transport, "unix_socket");
+  assert.equal(readEndpoint(userData).transport, process.platform === "win32" ? "named_pipe" : "unix_socket");
 });
 
 test("stopping during start leaves the restarted service's endpoint intact", async (t) => {

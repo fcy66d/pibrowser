@@ -23,11 +23,11 @@ test("writeEndpoint writes a rotating, owner-only file readable back", (t) => {
   const userData = tempUserData();
   t.after(() => rmSync(userData, { recursive: true, force: true }));
   const first = writeEndpoint(userData, "/tmp/pib-runtime-aaa/runtime.sock", 4242);
-  assert.equal(first.transport, "unix_socket");
+  assert.equal(first.transport, process.platform === "win32" ? "named_pipe" : "unix_socket");
   assert.equal(first.version, ENDPOINT_VERSION);
   assert.equal(first.browserPid, 4242);
   const file = join(userData, "LocalAgent", "endpoint.json");
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(readEndpoint(userData), first);
   // A second write rotates the token and generation; the address is the caller's to keep current.
   const second = writeEndpoint(userData, "/tmp/pib-runtime-bbb/runtime.sock", 4242);
@@ -122,7 +122,7 @@ test("CliCallRegistry routes each result by call id and ignores late or already 
 
 test("createRuntimeDir makes a 0700 temp directory and remove() deletes it", () => {
   const { dir, remove } = createRuntimeDir();
-  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  if (process.platform !== "win32") assert.equal(statSync(dir).mode & 0o777, 0o700);
   remove();
   assert.equal(existsSync(dir), false);
 });

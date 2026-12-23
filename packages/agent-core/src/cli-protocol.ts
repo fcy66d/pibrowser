@@ -25,7 +25,7 @@ export interface CliEndpoint {
   browserPid: number;
   generation: string;
   token: string;
-  transport: "unix_socket";
+  transport: "unix_socket" | "named_pipe";
   version: number;
 }
 
