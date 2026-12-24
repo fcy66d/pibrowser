@@ -18,6 +18,7 @@ import type {
   ModelProviderSettings,
 } from "@pibrowser/agent-core";
 import type { ProductMenuItem, ProductMenuRequest } from "@pibrowser/plugin-sdk";
+import { translationSectionForUrl, type TranslationOverlayAction, type TranslationOverlayState } from "./translation";
 
 export type {
   AgentEvent,
@@ -41,6 +42,8 @@ export const INTERNAL_PAGES = {
   "task-group": { url: "pibrowser://task-group", title: "任务组" },
   projects: { url: "pibrowser://projects", title: "我的项目" },
   "scheduled-tasks": { url: "pibrowser://scheduled-tasks", title: "定时任务" },
+  translation: { url: "pibrowser://translation", title: "翻译选项" },
+  "quick-translate": { url: "pibrowser://quick-translate", title: "快速翻译" },
 } as const;
 
 export type InternalPage = keyof typeof INTERNAL_PAGES;
@@ -55,6 +58,10 @@ export function internalPageForUrl(url: string): InternalPage | undefined {
   if (/^(?:pibrowser|chrome):\/\/task-group(?:\/|\?|$)/i.test(url)) return "task-group";
   if (/^(?:pibrowser|chrome):\/\/projects\/?$/i.test(url)) return "projects";
   if (/^pibrowser:\/\/scheduled-tasks\/?$/i.test(url)) return "scheduled-tasks";
+  if (/^pibrowser:\/\/translation\/?$/i.test(url)) return "translation";
+  if (/^pibrowser:\/\/quick-translate\/?$/i.test(url)) return "quick-translate";
+  const translation = translationSectionForUrl(url);
+  if (translation) return translation === "quick" ? "quick-translate" : "translation";
   return undefined;
 }
 
@@ -306,17 +313,6 @@ export interface StatusBubbleApi {
   pointer(x: number, y: number): void;
 }
 
-/** Page translation (ExecPlan 2026-12-14 P1): the state of one tab's translation, published by
- * the main process's TranslateManager. `idle` is the absence of an entry. */
-export interface TranslateState {
-  phase: "extracting" | "translating" | "translated" | "failed";
-  /** Paragraphs whose translation is inserted / the page's translatable paragraph count. */
-  done: number;
-  total: number;
-  /** Why a translation failed (user-readable; set only when `phase` is "failed"). */
-  error?: string;
-}
-
 /** One answered translate batch, the shell-facing form of the wire result: either the translations
  * (one per input, by index) or a user-readable error (`error` contains "cancelled" when the batch
  * was cancelled). */
@@ -336,10 +332,11 @@ export type TranslateBatchResult = AgentTranslateBatchResult;
 export interface TranslateBubbleApi {
   /** Asks for the current state once subscribed, since it may have arrived before that. */
   ready(): void;
-  onState(listener: (state: TranslateState | null) => void): () => void;
+  onState(listener: (state: TranslationOverlayState | null) => void): () => void;
   /** Sets the view to this size (CSS px) so it covers only what the card paints. */
-  resize(width: number, height: number): void;
-  action(kind: "cancel" | "restore" | "retry"): void;
+  resize(token: number, width: number, height: number): void;
+  move(token: number, deltaX: number, deltaY: number): void;
+  action(token: number, kind: TranslationOverlayAction, value?: string | boolean): Promise<void>;
 }
 
 /** A browser-history row (H2 history page). */
@@ -746,6 +743,13 @@ export type ThemePreference = "system" | "light" | "dark";
  * settles. */
 export const DEFAULT_AGENT_MODE: AgentMode = "local";
 
+/** Shell-side defaults for custom models, mirrored by agent-core registration. */
+export const CUSTOM_MODEL_DEFAULTS = {
+  contextWindow: 600_000,
+  maxTokens: 16_384,
+  input: ["text", "image"],
+} as const;
+
 /** Settings as the page sees them; keys are handled separately and never sent back in full. */
 export interface AppSettingsView {
   /** Default model for new conversations: a built-in provider id or a custom provider id. */
@@ -890,8 +894,8 @@ export interface ChromeImportOptions {
 export interface ChromeImportReport {
   bookmarks: { added: number; folders: number; skipped: number; error?: string };
   history: { added: number; error?: string };
-  /** `failed` cookies could not be decrypted or were refused by the session; `expired` ones were left out on purpose. */
-  cookies: { added: number; expired: number; failed: number; error?: string };
+  /** `failed` cookies could not be decrypted or were refused by the session; `appBound` ones use Chrome's App-Bound Encryption (Windows Chrome 127+), which only Chrome can open; `expired` ones were left out on purpose. */
+  cookies: { added: number; expired: number; failed: number; appBound?: number; error?: string };
   /** Why the extension list could not be read; set instead of `extensions` in that case. */
   extensionsError?: string;
   extensions: Array<
@@ -950,6 +954,8 @@ export interface LayoutState {
   showBookmarksBar: boolean;
   /** Native macOS fullscreen: the system hides the real traffic lights, so the strip draws stand-ins. Never set elsewhere. */
   fullScreen: boolean;
+  /** Windows hides the native frame and keeps the system caption buttons as a Window Controls Overlay at the top right; the top row leaves that box clear. */
+  windowControlsOverlay: boolean;
   /** New-tab history column width in CSS pixels, clamped to the platform limits by the main process. */
   historyColumnWidth: number;
   /** The agent sidebar (A1/A6) is visible; hidden means the page area widens. */
@@ -1066,7 +1072,7 @@ export interface ShellApi {
    * to the suggestions view and the main process has returned it to the shell; "background" means the
    * same for the view of a background tab the address bar just opened; "other" means elsewhere. */
   resolveOmniboxBlur(): Promise<"popup" | "background" | "other">;
-  /** The main process closes the suggestions when a page takes focus or the window is hidden. */
+  /** The main process dismissed the suggestions or the user pressed the active native page. */
   onOmniboxPopupDismiss(listener: () => void): () => void;
   /** ⌘,: open the settings tab. */
   onOpenSettings(listener: () => void): () => void;
@@ -1242,7 +1248,25 @@ export const IPC = {
   TRANSLATE_BUBBLE_READY: "translate-bubble:ready",
   TRANSLATE_BUBBLE_STATE: "translate-bubble:state",
   TRANSLATE_BUBBLE_RESIZE: "translate-bubble:resize",
+  TRANSLATE_BUBBLE_MOVE: "translate-bubble:move",
   TRANSLATE_BUBBLE_ACTION: "translate-bubble:action",
+  TRANSLATION_TOGGLE_PANEL: "translation:toggle-panel",
+  TRANSLATION_CLOSE_PANEL: "translation:close-panel",
+  TRANSLATION_PANEL_CHANGED: "translation:panel-changed",
+  TRANSLATION_OPEN: "translation:open",
+  TRANSLATION_NAVIGATE: "translation:navigate",
+  TRANSLATION_RECORD_SHORTCUT: "translation:record-shortcut",
+  TRANSLATION_PREFERENCES: "translation:preferences",
+  TRANSLATION_SAVE_PREFERENCES: "translation:save-preferences",
+  TRANSLATION_EDIT_LIST: "translation:edit-list",
+  TRANSLATION_PREFERENCES_CHANGED: "translation:preferences-changed",
+  TRANSLATION_CLEAR_CACHE: "translation:clear-cache",
+  TRANSLATION_DETECT: "translation:detect",
+  TRANSLATION_QUICK: "translation:quick",
+  TRANSLATION_QUICK_CANCEL: "translation:quick-cancel",
+  TRANSLATION_QUICK_PROGRESS: "translation:quick-progress",
+  TRANSLATION_RELOAD: "translation:reload",
+  TRANSLATION_COPY: "translation:copy",
   OMNIBOX_SUGGEST: "omnibox:suggest",
   OMNIBOX_SEARCH_SUGGEST: "omnibox:search-suggest",
   OMNIBOX_REMOVE_HISTORY: "omnibox:remove-history",

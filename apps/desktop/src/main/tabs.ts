@@ -11,8 +11,10 @@ import { describeNavigationError } from "./error-page";
 import type { NetworkLog, TabNetworkLog } from "./network-log";
 import type { ConsoleLog, TabConsoleLog } from "./console-log";
 import { taskPageCommand } from "./task-page-cdp";
-import { blockedTaskHost } from "./blocked-host";
+import { blockedTaskHost } from "../shared/blocked-host";
 import { isTaskPageUrl } from "./task-browser";
+import { t } from "./ui-text";
+import { translationSectionForUrl, translationSectionUrl, type TranslationSection } from "../shared/translation";
 
 interface Tab {
   id: string;
@@ -41,6 +43,8 @@ interface Tab {
   titleOverride?: string;
   /** The tab that opened this one; Chrome returns to it when this tab closes. */
   openerId?: string;
+  /** Candidate download navigation of a page-opened popup, recorded before the first web commit. */
+  popupUrl?: string;
   /** Persistent display role; independent of whether the task still controls this tab. */
   taskRole?: TaskPageRole;
   /** The task opened this tab (a task page, or a popup of one); the sidebar rests closed while it
@@ -71,7 +75,7 @@ interface Tab {
   /** Viewport override held by an active task: "hidden" is the host's non-paintable viewport,
    * "page" is one the page set through Playwright. */
   taskViewport?: "hidden" | "page";
-  /** True while applyVisibility keeps this task-controlled view hidden behind the shell. */
+  /** True while the task's page is hidden and needs a layout viewport. */
   taskViewHidden: boolean;
   navigationVersion: number;
 }
@@ -86,6 +90,8 @@ const MAX_CLOSED_TABS = 25;
 /** Delayed second read of a tab's selection after a click (F1), in ms: long enough for the page's
  * own click handlers to have cleared a selection, short enough to feel like it vanished at once. */
 const SELECTION_RECHECK_DELAY = 120;
+/** Isolated world for inspecting a blank download popup's document. */
+const DOWNLOAD_POPUP_WORLD = 1003;
 
 /** Where the page views go: the area right of the tab rail, left of the sidebar, below the top bar. */
 export type ContentBounds = () => Rectangle;
@@ -114,7 +120,7 @@ export interface TabManagerOptions {
   /** Where each tab's console messages are logged (ADR 0025). */
   consoleLog: ConsoleLog;
   /** Called when a tab's page is pressed or takes keyboard focus, so the shell can close what it shows over it. */
-  onPageInteract: () => void;
+  onPageInteract: (pressedActivePage: boolean) => void;
   /** Closes the owning window after its final tab is gone, matching Chrome. */
   onEmpty: () => void;
   /** Chrome extension API tracking is restricted to the persistent main session by the shell. */
@@ -134,11 +140,15 @@ export interface TabManagerOptions {
   onTargetUrl: (url: string) => void;
   /** The pointer moved over or left the active page, in page coordinates, for the status bubble's
    * avoidance of the pointer. */
-  onPagePointer?: (event: { type: "move" | "leave"; x: number; y: number }) => void;
+  onPagePointer?: (tabId: string, event: { type: "move" | "leave"; x: number; y: number; modifiers?: Electron.MouseInputEvent["modifiers"] }) => void;
   /** The page area changed position or size (every tab was re-laid out). */
   onLayout?: () => void;
   /** Text selected in the active page (F1): empty selection clears the pending quote chip. */
   onSelection: (tabId: string, text: string, url: string) => void;
+  onPageSelectionGesture?: (tabId: string) => void;
+  onPageLoaded?: (tabId: string) => void;
+  onPageModifier?: (tabId: string, input: Electron.Input) => void;
+  onPageScroll?: () => void;
   /** The window title for the active tab, or null when the window has no tab. */
   onTitle: (title: string | null) => void;
   /** The active tab's main-frame navigation failed and the shell now draws the error page: the
@@ -148,8 +158,7 @@ export interface TabManagerOptions {
   /** A tab's main frame started navigating to a new document (not an in-page navigation): what the
    * page carried is gone; the shell resets per-page state (page translation). */
   onMainFrameNavigated?: (tabId: string) => void;
-  /** A document became ready in the tab: the shell refreshes its per-page caches (page language). */
-  onDocumentReady?: (tabId: string) => void;
+  onMainFrameUrlChanged?: (tabId: string) => void;
   /** A tab's page was destroyed (closed): the shell drops its per-tab state and cancels its work. */
   onTabClosed?: (tabId: string) => void;
 }
@@ -202,7 +211,6 @@ export class TabManager {
   /** Task tabs join the normal rail without activating and share this window's partition. */
   async createTaskTab(url: string, prepare: (contents: WebContents) => Promise<() => void>): Promise<TabSummary> {
     const view = new WebContentsView({ webPreferences: { partition: this.options.partition, sandbox: true, backgroundThrottling: false } });
-    view.setVisible(false);
     this.openingInBackground = true;
     let tab: Tab;
     try {
@@ -252,11 +260,7 @@ export class TabManager {
     }
     tab.releaseTask();
     tab.releaseTask = undefined;
-    if (!tab.view.webContents.isDestroyed()) {
-      // Return it to the normal tab layer; once selected it must not stay below the renderer.
-      this.options.contentView.addChildView(tab.view);
-      this.applyVisibility();
-    }
+    if (tab.view.webContents && !tab.view.webContents.isDestroyed()) this.applyVisibility();
     // The task letting the page go ends its strip flash (taskOperating).
     this.notify();
   }
@@ -409,10 +413,7 @@ export class TabManager {
       // A tab can be torn down while lent out (a popup closed mid-task releases after the close);
       // both the view and its webContents may already be gone, and touching them crashes the main
       // process with a blocking error dialog.
-      if (tab.view && tab.view.webContents && !tab.view.webContents.isDestroyed()) {
-        this.options.contentView.addChildView(tab.view);
-        this.applyVisibility();
-      }
+      if (tab.view.webContents && !tab.view.webContents.isDestroyed()) this.applyVisibility();
       this.notify();
     };
     tab.borrowedForTask = release;
@@ -438,7 +439,7 @@ export class TabManager {
       return existing;
     }
     const openerId = this.activeId;
-    const creation = this.create(INTERNAL_PAGES[page].url, { activate: false });
+    const creation = this.create(page === "quick-translate" ? translationSectionUrl("quick") : INTERNAL_PAGES[page].url, { activate: false });
     this.openingInternalPages.set(page, creation);
     try {
       const { id } = await creation;
@@ -451,12 +452,24 @@ export class TabManager {
     }
   }
 
+  async navigateTranslation(id: string, section: TranslationSection): Promise<void> {
+    const tab = this.tabs.get(id);
+    if (!tab || id !== this.activeId) return;
+    const contents = tab.view.webContents;
+    const page = internalPageForUrl(contents.getURL());
+    if (page !== "translation" && page !== "quick-translate") return;
+    const next = translationSectionUrl(section);
+    if (translationSectionForUrl(contents.getURL())) await contents.executeJavaScript(`location.hash = ${JSON.stringify(next.split("#")[1])}`);
+    else await contents.loadURL(next);
+  }
+
   /** Wires a page view into the rail. The caller decides what loads in it: `create` loads a URL,
    * a page-opened popup is already loading when its view arrives, so its first requests are not recorded. */
   private register(view: WebContentsView, initialUrl: string, atIndex: number, fromPage: boolean): Tab {
     const id = `tab-${++this.seq}`;
     const page = internalPageForUrl(initialUrl);
-    if (page) view.setVisible(false);
+    // Registration happens before activation, including for page-opened background tabs.
+    view.setVisible(false);
     this.options.contentView.addChildView(view);
     view.setBounds(this.options.bounds());
     // Recording starts before the first load so that a page's startup requests are captured too.
@@ -473,14 +486,16 @@ export class TabManager {
       this.notify();
       this.onVisitIfLoaded(tab);
     });
-    view.webContents.on("focus", () => this.options.onPageInteract());
+    view.webContents.on("focus", () => this.options.onPageInteract(false));
     view.webContents.on("before-mouse-event", (_event, input: Electron.MouseInputEvent) => {
-      if (input.type === "mouseDown" || input.type === "contextMenu") this.options.onPageInteract();
+      if (input.type === "mouseDown" || input.type === "contextMenu") this.options.onPageInteract(this.activeId === id);
       if (this.activeId === id && (input.type === "mouseMove" || input.type === "mouseLeave")) {
-        this.options.onPagePointer?.({ type: input.type === "mouseMove" ? "move" : "leave", x: input.x, y: input.y });
+        this.options.onPagePointer?.(id, { type: input.type === "mouseMove" ? "move" : "leave", x: input.x, y: input.y, modifiers: input.modifiers });
       }
+      if (input.type === "mouseWheel" && this.activeId === id) this.options.onPageScroll?.();
       // A finished drag in the page may have selected text: read it once, throttled per tab (F1).
       if (input.type === "mouseUp" && this.activeId === id) {
+        if (input.button === "left") this.options.onPageSelectionGesture?.(id);
         void this.readSelection(tab);
         // Pages clear their selection in the click handler, after mouseUp: re-read once more
         // just after, so a chip mirroring a selection the page already dropped disappears too.
@@ -501,13 +516,11 @@ export class TabManager {
       tab.navigationVersion++;
       if (isSameDocument) return;
       tab.pendingUrl = url;
+      if (tab.openerId && tab.fromPage && isNewTabPage(view.webContents.getURL())) tab.popupUrl = url;
       // The shell can name a session before the initial blank document starts loading.
       if (tab.navigationVersion !== 1 || url !== HOME_URL) delete tab.titleOverride;
       this.notify();
       this.options.onMainFrameNavigated?.(id);
-    });
-    view.webContents.on("dom-ready", () => {
-      this.options.onDocumentReady?.(id);
     });
     view.webContents.on("did-stop-loading", () => {
       tab.loading = false;
@@ -516,9 +529,11 @@ export class TabManager {
       this.applyVisibility();
       this.onVisitIfLoaded(tab);
       this.notify();
+      this.options.onPageLoaded?.(tab.id);
     });
     view.webContents.on("did-navigate", () => {
       tab.pendingUrl = undefined;
+      tab.popupUrl = undefined;
       tab.navigationError = undefined;
       this.applyStoredZoom(tab);
       this.applyVisibility();
@@ -526,14 +541,19 @@ export class TabManager {
       this.clearSelectionReport(tab);
       this.notify();
     });
-    view.webContents.on("did-navigate-in-page", () => this.notify());
+    view.webContents.on("did-navigate-in-page", (_event, _url, isMainFrame) => {
+      this.notify();
+      if (isMainFrame) this.options.onMainFrameUrlChanged?.(tab.id);
+    });
     view.webContents.on("audio-state-changed", ({ audible }) => {
       tab.audible = audible;
       this.notify();
     });
-    // Chrome keeps Cmd+1..9 out of its menus; key equivalents are per-window, so we watch the page's keys here.
-    // Cmd+1..8 select by absolute position, Cmd+9 selects the last tab, out-of-range presses do nothing.
+    // Chrome keeps Cmd+1..9 (macOS) / Ctrl+1..9 (Windows, Linux) out of its menus; key equivalents
+    // are per-window, so we watch the page's keys here. Digit 1..8 selects by absolute position,
+    // digit 9 selects the last tab, out-of-range presses do nothing.
     view.webContents.on("before-input-event", (event, input) => {
+      if (tab.id === this.activeId) this.options.onPageModifier?.(id, input);
       if (input.type !== "keyDown") return;
       if (tab.id === this.activeId && this.options.onPageKey?.(event, input)) return;
       // Esc stops a loading page, as in Chrome; once loaded the page keeps the key for its own dialogs.
@@ -547,7 +567,10 @@ export class TabManager {
         this.cycle(input.shift ? -1 : 1);
         return;
       }
-      if (!input.meta || input.control || input.alt || input.shift) return;
+      const isMac = process.platform === "darwin";
+      const primary = isMac ? input.meta : input.control;
+      const secondary = isMac ? input.control : input.meta;
+      if (!primary || secondary || input.alt || input.shift) return;
       const digit = /^Digit([1-9])$/.exec(input.code);
       if (!digit || this.order.length === 0) return;
       event.preventDefault();
@@ -755,6 +778,7 @@ export class TabManager {
     const view = new WebContentsView({ webContents: guest });
     const tab = this.register(view, url, this.order.indexOf(opener.id) + 1, true);
     tab.openerId = opener.id;
+    tab.popupUrl = url;
     void this.identify(tab).then(() => adopted?.(tab)).catch(() => { /* The page closed before Chromium answered; it is already gone from the rail. */ });
     // An activation suppressed by `openingInBackground` (a task page's popup) still joins the rail.
     if (disposition === "background-tab" || this.openingInBackground) this.notify();
@@ -827,6 +851,35 @@ export class TabManager {
   /** Closes the tab without keeping it for Reopen Closed Tab: the shell reopens it in another window. */
   detach(id: string): void {
     this.tabs.get(id)?.view.webContents.close();
+  }
+
+  /** A popup used only to start a download has no document to keep in the strip. */
+  dismissDownloadPopup(contentsId: number, urlChain: readonly string[]): void {
+    const id = this.findByWebContentsId(contentsId);
+    const tab = id ? this.tabs.get(id) : undefined;
+    if (!tab?.popupUrl || !urlChain.includes(tab.popupUrl)) return;
+    const contents = tab.view.webContents;
+    const version = tab.navigationVersion;
+    const canDismiss = () => !contents.isDestroyed() && tab.navigationVersion === version && tab.popupUrl !== undefined &&
+      !tab.navigationError && !contents.isLoadingMainFrame() && isNewTabPage(contents.getURL()) && !contents.navigationHistory.canGoBack();
+    const dismiss = async () => {
+      if (!canDismiss()) return;
+      // Some sites open about:blank first, then navigate it to the download. Keep a popup the
+      // opener has populated, even if the document still has a blank URL.
+      if (contents.getURL()) {
+        const empty: unknown = await contents.executeJavaScriptInIsolatedWorld(DOWNLOAD_POPUP_WORLD, [{
+          code: "!document.title && document.head?.childNodes.length === 0 && document.body?.childNodes.length === 0",
+        }]).catch(() => false);
+        if (empty !== true || !canDismiss()) return;
+      }
+      this.detach(tab.id);
+    };
+    // Let will-download return and the aborted navigation settle before closing its tab.
+    setImmediate(() => {
+      if (contents.isDestroyed()) return;
+      if (contents.isLoadingMainFrame()) contents.once("did-stop-loading", () => void dismiss());
+      else void dismiss();
+    });
   }
 
   /** Closes a task-scope tab at the model's request (CDP Page.close / Target.closeTarget /
@@ -997,7 +1050,7 @@ export class TabManager {
     const page = internalPageForUrl(url);
     // The task group home's path segment carries the conversation id; keep it intact, unlike the
     // canonical (id-less) form of the other internal pages (B-034).
-    const target = page && page !== "task-group" ? INTERNAL_PAGES[page].url : url;
+    const target = page && page !== "task-group" && !translationSectionForUrl(url) ? INTERNAL_PAGES[page].url : url;
     return tab.view.webContents.loadURL(target).catch(() => { /* Navigation errors are handled by did-fail-load. */ });
   }
 
@@ -1168,14 +1221,12 @@ export class TabManager {
     this.options.onLayout?.();
   }
 
-  /** True when the tab's native view paints the page area right now — active and committed, no
-   * navigation error, neither an internal page nor the new-tab surface: only such a view may hold
-   * the keyboard. */
+  /** True when the tab's native view owns the page area. Only that view may receive keyboard focus. */
   pageViewPaints(id: string): boolean {
     const tab = this.tabs.get(id);
     if (!tab || this.activeId !== id || tab.navigationError) return false;
-    const url = tab.view.webContents.getURL();
-    return internalPageForUrl(url) === undefined && (tab.fromPage || !isNewTabPage(url));
+    const url = tab.view.webContents?.getURL();
+    return url !== undefined && !internalPageForUrl(url) && (tab.fromPage || !isNewTabPage(url));
   }
 
   /** Names the tab that hosts the conversation, including while its blank document is loading.
@@ -1191,30 +1242,14 @@ export class TabManager {
 
   /** Internal pages and the new-tab page are drawn by the shell; their native views stay hidden.
    * A page-opened popup on about:blank is content the opener wrote, not the new-tab page.
-   * When the shell owns the whole page area (new tab, internal page or navigation error) no page
-   * view may paint there: child views always sit above the shell renderer, so a task-controlled
-   * view left visible would cover the surface the shell draws. */
+   * Only the active tab may paint. A background task keeps its layout viewport via CDP, since a
+   * visible view could show through an uncommitted popup or over a shell-drawn surface. */
   private applyVisibility(): void {
-    const active = this.activeId ? this.tabs.get(this.activeId) : undefined;
-    const activeUrl = active?.view.webContents.getURL() ?? "";
-    const shellDrawn = !active || Boolean(active.navigationError) || Boolean(internalPageForUrl(activeUrl)) || (!active.fromPage && isNewTabPage(activeUrl));
     for (const [tabId, tab] of this.tabs) {
-      const url = tab.view.webContents?.getURL() ?? "";
-      const visible = !shellDrawn && tabId === this.activeId && !tab.navigationError && !internalPageForUrl(url) && (tab.fromPage || !isNewTabPage(url));
-      // Background task views need an in-window viewport for CDP actionability, but must be
-      // below the shell renderer and ordinary pages so they cannot cover them or intercept input.
+      const visible = this.pageViewPaints(tabId);
       const taskControlled = Boolean(tab.releaseTask || tab.borrowedForTask);
-      if (taskControlled) {
-        const children = this.options.contentView.children;
-        const current = children.indexOf(tab.view);
-        const index = visible ? children.length - 1 : 0;
-        if (current !== index) this.options.contentView.addChildView(tab.view, index);
-      }
-      // A task view only stays painted while a page view owns the page area. Hidden, it keeps its
-      // bounds and keeps running, so a task in flight can still drive it while the user is elsewhere.
-      const paints = visible || (taskControlled && !shellDrawn);
-      tab.view.setVisible(paints);
-      if (taskControlled && !paints) {
+      tab.view.setVisible(visible);
+      if (taskControlled && !visible) {
         tab.taskViewHidden = true;
         if (tab.taskViewport === undefined) this.applyHiddenViewport(tab);
         continue;
@@ -1292,7 +1327,9 @@ export class TabManager {
     // A malformed id segment (e.g. a stray `%`) must not reject the whole snapshot, so the decode is
     // fail-soft: an undecodable id simply leaves the group name to fall back below.
     const taskGroupId = page === "task-group" ? safeDecodeURIComponent(url.split("/").pop() ?? "") ?? undefined : undefined;
-    const internalTitle = page === "task-group" && taskGroupId ? this.options.taskGroupName?.(taskGroupId) ?? INTERNAL_PAGES["task-group"].title : internal?.title;
+    const internalTitle = page === "task-group" && taskGroupId ? this.options.taskGroupName?.(taskGroupId) ?? INTERNAL_PAGES["task-group"].title :
+      page === "translation" ? t(INTERNAL_PAGES.translation.title, "Translation options") :
+      page === "quick-translate" ? t(INTERNAL_PAGES["quick-translate"].title, "Quick translate") : internal?.title;
     // The in-shell new-tab surface uses the same URL as the renderer, even before commit.
     const newTabTitle = !tab.fromPage && isNewTabPage(url) ? tab.titleOverride ?? "新标签页" : undefined;
     return {
@@ -1300,7 +1337,7 @@ export class TabManager {
       webContentsId: webContents.id,
       // Canonicalize the committed internal URL (Chromium appends a slash), except the task group
       // home, whose id segment is load-bearing.
-      url: internal && !tab.pendingUrl && page !== "task-group" ? internal.url : url,
+      url: internal && !tab.pendingUrl && page !== "task-group" && !translationSectionForUrl(url) ? internal.url : url,
       ...(page ? { internalPage: page } : {}),
       title: newTabTitle ?? internalTitle ?? (tab.navigationError ? hostOf(tab.navigationError.url) || "无法访问此网站" : webContents.getTitle()),
       active: tab.id === this.activeId,
@@ -1337,8 +1374,12 @@ export class TabManager {
 
 const SETTINGS_FAVICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#707984" stroke-width="2" stroke-linejoin="round"><path d="m9 3-.7 2.4-2 .9L4 5.8l-2 3.4 1.7 1.8v2L2 14.8l2 3.4 2.3-.5 2 .9L9 21h6l.7-2.4 2-.9 2.3.5 2-3.4-1.7-1.8v-2L22 9.2l-2-3.4-2.3.5-2-.9L15 3Z"/><circle cx="12" cy="12" r="3"/></svg>')}`;
 
+const TRANSLATION_FAVICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#707984" stroke-width="1.8" stroke-linecap="round"><path d="M3 6h10M8 3v3m3 0c-1 5-4 8-8 10m2-7c1 3 3 5 5 6m3 6 4.5-10 4.5 10m-7-3h5"/></svg>')}`;
+
 const INTERNAL_FAVICONS: Record<InternalPage, string> = {
   settings: SETTINGS_FAVICON,
+  translation: TRANSLATION_FAVICON,
+  "quick-translate": TRANSLATION_FAVICON,
   "scheduled-tasks": `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#707984" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>')}`,
   downloads: `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#707984" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg>')}`,
   history: `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#707984" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>')}`,

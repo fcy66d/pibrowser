@@ -7,11 +7,11 @@
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RENDERER = join(ROOT, "apps/desktop/src/renderer/src");
 const FIXED = /position:\s*(?:fixed|["']fixed["'])/;
 

@@ -328,13 +328,18 @@ export function outcomeLine(label: string, task: TaskClock): string {
   return task.startedAt > 0 ? `${label} · ${formatElapsed(Date.now() - task.startedAt)}` : label;
 }
 
+/** Base name of an agent file path; Windows paths use `\`, POSIX paths use `/`. */
+export function fileBaseName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
 /** Turns an agent event into panel entries. */
 export function entriesFor(event: AgentEvent, key: { current: number }, task: TaskClock): Entry[] {
   switch (event.kind) {
     case "blocked":
       return [{ key: ++key.current, kind: "blocked", text: `${event.host} 在「AI 不可访问的网站」名单里，已拒绝。` }];
     case "file":
-      return [{ key: ++key.current, kind: "file", text: event.path.split("/").pop() ?? event.path, path: event.path }];
+      return [{ key: ++key.current, kind: "file", text: fileBaseName(event.path), path: event.path }];
     case "tool": {
       // The row keeps a friendly summary; the raw tool call lives in the always-present detail node
       // (CSS-hidden when collapsed) so the row stays verifiable and the expansion has real content.
@@ -359,7 +364,7 @@ export function entriesFor(event: AgentEvent, key: { current: number }, task: Ta
     case "message":
       return [{ key: ++key.current, kind: "agent", text: event.text.trim(), at: Date.now() }];
     case "thinking":
-      return [{ key: ++key.current, kind: "thinking", text: event.text, at: Date.now() }];
+      return event.text.trim() ? [{ key: ++key.current, kind: "thinking", text: event.text, at: Date.now() }] : [];
     case "error":
       return [
         { key: ++key.current, kind: "agent", text: event.message, error: true, at: Date.now() },
@@ -398,6 +403,7 @@ export function entriesFor(event: AgentEvent, key: { current: number }, task: Ta
       }];
     case "text_delta":
     case "thinking_delta":
+    case "thinking_end":
     case "usage":
     case "context-usage":
     case "session":

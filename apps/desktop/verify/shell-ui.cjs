@@ -1,15 +1,20 @@
 // Verify the built desktop shell in Electron with a disposable profile and local pages.
 const assert = require("node:assert/strict");
 const { execFile } = require("node:child_process");
-const { copyFile, mkdtemp, mkdir, readFile, realpath, unlink, writeFile } = require("node:fs/promises");
+const { copyFile, mkdtemp, mkdir, readFile, realpath, rm, unlink, writeFile } = require("node:fs/promises");
 const { createServer } = require("node:http");
 const { readFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join, dirname } = require("node:path");
+const { join, basename, dirname } = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { promisify } = require("node:util");
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, screen, session, webContents: allWebContents } = require("electron");
 const { removeProfile } = require("./cleanup-profile.cjs");
 const { COMPOSER, composerInstall, composerSet } = require("./composer.cjs");
+
+/** File-manager wording the renderer uses for the deliverable card's reveal action. */
+const REVEAL_ACTION = process.platform === "darwin" ? "在 Finder 中显示" : "在文件夹中显示";
+const REVEAL_ERROR = process.platform === "darwin" ? "无法在 Finder 中显示" : "无法在文件夹中显示";
 
 /** Optional, set once the shell window exists: extra state printed with a timeout. */
 let diagState = async () => "";
@@ -156,8 +161,13 @@ async function verifyTooltips(window, js) {
   const previousDiag = diagState;
   let openedPanel = false;
   let initialWidth;
-  const move = (x, y) => window.webContents.sendInputEvent({ type: "mouseMove", x, y });
+  const debuggerClient = window.webContents.debugger;
+  // A pointer move goes through the DevTools protocol rather than sendInputEvent: under Windows
+  // focus hand-offs the shell can miss a synthetic move and never enter :hover, while CDP input
+  // goes through the same path a real pointer does.
+  const move = (x, y) => debuggerClient.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   try {
+    debuggerClient.attach("1.3");
     await until("shell tooltip's native view loads", () => Boolean(tooltipView()));
     const view = tooltipView();
     await until("shell tooltip's renderer has mounted", () => view.webContents.executeJavaScript('document.body.classList.contains("shell-tooltip-view")'));
@@ -168,7 +178,7 @@ async function verifyTooltips(window, js) {
     diagState = async () => `${await previousDiag()} tip=${JSON.stringify({ visible: view.getVisible(), ...(await js((selector) => {
       const button = document.querySelector(selector);
       return { hover: button?.matches(":hover"), title: button?.getAttribute("title"), ruler: document.querySelector(".tooltip-ruler")?.textContent };
-    }, selector)) })}`;
+    }, selector)), view: await view.webContents.executeJavaScript(`(() => { const tip = document.querySelector(".tooltip"); const key = document.querySelector(".tooltip kbd"); return { hasTip: Boolean(tip), opacity: tip ? getComputedStyle(tip).opacity : null, anim: tip ? tip.getAnimations().map((a) => a.playState + ":" + a.currentTime) : null, hasKey: Boolean(key), text: tip?.textContent ?? null }; })()`).catch((error) => ({ error: error.message })) })}`;
     initialWidth = await js(() => document.querySelector(".sidebar").offsetWidth);
     const readTip = () => view.webContents.executeJavaScript(`(() => {
       const tip = document.querySelector(".tooltip");
@@ -192,7 +202,7 @@ async function verifyTooltips(window, js) {
       app.focus({ steal: true });
       window.webContents.focus();
       await until("shell renderer is ready for hover", () => window.isFocused() && js(() => document.hasFocus()));
-      move(12, 12);
+      await move(12, 12);
       let point;
       await until("screenshot button is visible at its center", async () => {
         point = await js((selector) => {
@@ -205,10 +215,21 @@ async function verifyTooltips(window, js) {
         return Boolean(point);
       });
       const { x, y, top } = point;
-      move(x, y);
+      await move(x, y);
       let result;
+      // A move right after a layout pass can land before the renderer resizes; keep sending it
+      // until the button reports hover before asserting on the tooltip.
+      await until(`screenshot button takes hover at ${width}px in ${theme}`, async () => {
+        await move(x, y);
+        return await js((selector) => document.querySelector(selector)?.matches(":hover") === true, selector);
+      });
       await until(`native tooltip appears above the button at ${width}px in ${theme}`, async () => {
-        if (!view.getVisible()) return false;
+        if (!view.getVisible()) {
+          // A stray OS mouse event (window activation) can reset hover during the dwell delay;
+          // move the pointer back onto the button until the tooltip reaches the native view.
+          if (!await js((selector) => document.querySelector(selector)?.matches(":hover") === true, selector)) await move(x, y);
+          return false;
+        }
         result = await readTip();
         return Boolean(result);
       });
@@ -221,7 +242,7 @@ async function verifyTooltips(window, js) {
       const bounds = view.getBounds();
       assert(Math.abs(bounds.x + result.arrowX - x) <= 1, "arrow points at the screenshot button's center");
       assert(Math.abs(top - bounds.y - result.bottom - 9) <= 1, "tooltip body sits nine pixels above the button");
-      move(12, 12);
+      await move(12, 12);
       await until("moving the pointer away hides the tooltip", async () => !view.getVisible() && await js((selector) =>
         document.querySelector(selector).hasAttribute("title"), selector));
     }
@@ -232,6 +253,7 @@ async function verifyTooltips(window, js) {
     await until("Escape hides the keyboard tooltip", () => !view.getVisible());
     assert(await js((selector) => document.activeElement.matches(selector), selector), "Escape leaves focus on the button");
   } finally {
+    if (debuggerClient.isAttached()) debuggerClient.detach();
     diagState = previousDiag;
     if (initialWidth !== undefined) await js((width) => window.piBrowser.shell.setPanelWidth(width), initialWidth);
     if (openedPanel) await js(() => window.piBrowser.shell.togglePanel(false));
@@ -672,7 +694,9 @@ async function verifyHistoryTab(window, js) {
     assert(await js(() => {
       const clear = document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect();
       const header = document.querySelector('.visits-page:not([hidden]) .visits-header').getBoundingClientRect();
-      return clear.right <= header.right - 20 && clear.left >= header.left;
+      // Fractional DPI scaling (150%) snaps layout edges to device pixels, so compare with a
+      // sub-pixel tolerance instead of requiring an exact CSS pixel boundary.
+      return clear.right <= header.right - 20 + 0.5 && clear.left >= header.left - 0.5;
     }), await js(() => JSON.stringify({ clear: document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect(), header: document.querySelector('.visits-page:not([hidden]) .visits-header').getBoundingClientRect(), page: document.querySelector('.visits-page:not([hidden])').getBoundingClientRect(), innerWidth })));
     await writeWindowCapture(join(tmpdir(), 'pibrowser-history-plain.png'), window);
     await setSearch('History one');
@@ -688,11 +712,11 @@ async function verifyHistoryTab(window, js) {
     await until('a row opens in the history tab itself', async () => (await tabs()).find((tab) => tab.active)?.url === `${origin}/one` && !await historyVisible() && placeholder.getVisible());
     await js(() => window.piBrowser.tabs.back());
     await until('Back restores the history page in the same tab', async () => await historyVisible() && (await tabs()).find((tab) => tab.active)?.id === history.id);
-    await js(() => {
+    await js((primary) => {
       const row = [...document.querySelectorAll('.visits-open')].find((button) => button.querySelector('.visits-title')?.textContent === 'History two');
-      row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true }));
-    });
-    await until('⌘-click opens the row in a background tab', async () => (await tabs()).some((tab) => tab.url === `${origin}/two` && !tab.active) && (await tabs()).find((tab) => tab.active)?.id === history.id);
+      row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...primary }));
+    }, process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true });
+    await until('Cmd/Ctrl-click opens the row in a background tab', async () => (await tabs()).some((tab) => tab.url === `${origin}/two` && !tab.active) && (await tabs()).find((tab) => tab.active)?.id === history.id);
     const count = (await tabs()).length;
     await chooseBrowserMenu(window, js, 'history', true);
     await until('the browser menu reuses the history tab', async () => (await tabs()).find((tab) => tab.active)?.id === history.id && (await tabs()).length === count && await historyVisible());
@@ -769,7 +793,7 @@ async function verifyHistoryTab(window, js) {
       await js((id) => window.piBrowser.tabs.activate(id), history.id);
       await until(`history clear button is ready for the ${theme} capture`, () => js(() =>
         Boolean(document.querySelector('.visits-page:not([hidden]) .visits-clear:enabled'))));
-      assert(await js(() => document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect().right <= innerWidth - 20), await js(() => JSON.stringify({ clear: document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect(), header: document.querySelector('.visits-page:not([hidden]) .visits-header').getBoundingClientRect(), page: document.querySelector('.visits-page:not([hidden])').getBoundingClientRect(), innerWidth })));
+      assert(await js(() => document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect().right <= innerWidth - 20 + 0.5), await js(() => JSON.stringify({ clear: document.querySelector('.visits-page:not([hidden]) .visits-clear').getBoundingClientRect(), header: document.querySelector('.visits-page:not([hidden]) .visits-header').getBoundingClientRect(), page: document.querySelector('.visits-page:not([hidden])').getBoundingClientRect(), innerWidth })));
       await writeWindowCapture(join(tmpdir(), `pibrowser-history-${theme}.png`), window);
     }
     console.log('PASS: history and extensions are internal-page tabs — ⌘Y, menu and chrome:// alias open or reuse them, Find maps to the page search, rows navigate in place or in the background, records can be removed, and the settings search links to the extensions page');
@@ -947,16 +971,48 @@ async function verifySettingsExperience(window, js, settingsFile) {
   await js(() => [...document.querySelectorAll(".settings-modal button")].find((button) => button.textContent === "手动添加模型")?.click());
   await until("manual model row appears", () => js(() => Boolean(document.querySelector(".custom-model-id"))));
   await setInput(".custom-model-id", "verify-model");
+  await click(".custom-model-advanced summary");
+  assert.deepEqual(await js(() => {
+    const context = document.querySelector("#custom-model-0-context");
+    return {
+      input: document.querySelector("#custom-model-0-input")?.dataset.value,
+      context: context?.value || context?.placeholder,
+    };
+  }), { input: "text-image", context: "600000" });
+  // The last select is near the dialog footer. A DOM click alone would also work on a clipped option.
+  await js(() => {
+    const body = document.querySelector(".settings-modal-body");
+    body.scrollTop = body.scrollHeight;
+    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await click("#custom-model-0-input");
+  await until("the image modality is visible and clickable inside the dialog", () => js(() => {
+    const option = document.querySelector('#custom-model-0-input-menu [data-value="text-image"]');
+    if (!option) return false;
+    const bounds = document.querySelector(".settings-modal-body").getBoundingClientRect();
+    const rect = option.getBoundingClientRect();
+    return rect.top >= bounds.top && rect.bottom <= bounds.bottom &&
+      option.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  }));
+  await click('#custom-model-0-input-menu [data-value="text-image"]');
+  await until("choosing the modality returns focus to the trigger", () => js(() =>
+    document.activeElement?.id === "custom-model-0-input" && document.activeElement.dataset.value === "text-image"));
   await js(() => [...document.querySelectorAll(".settings-modal button")].find((button) => button.textContent === "保存供应商")?.click());
   await until("custom provider is saved and selected with its model", async () => {
     const saved = JSON.parse(await readFile(settingsFile, "utf8"));
     return saved.customProviders?.length === 1 &&
       saved.customProviders[0].baseUrl === "http://127.0.0.1:9/v1" &&
-      saved.customProviders[0].models.some((model) => model.id === "verify-model") &&
+      saved.customProviders[0].models.some((model) => model.id === "verify-model" && model.input.includes("image")) &&
       saved.selectedModel.providerId === saved.customProviders[0].id &&
       saved.selectedModel.modelId === "verify-model" &&
       await js(() => Boolean(document.querySelector("#settings-custom-providers .settings-custom-provider-row")));
   });
+  await click("#settings-model");
+  await until("custom model menu shows the default context and image support", () => js(() => {
+    const option = document.querySelector('#settings-model-menu [data-value="verify-model"]');
+    return option?.textContent.includes("图像输入") && option.querySelector(".settings-select-option-meta")?.textContent === "600K 上下文";
+  }));
+  await key("Escape");
 
   // Per-provider key: save never claims verification, a stored key never echoes back, then clear.
   await setInput("#settings-api-key", "pibrowser-verify-key");
@@ -1045,7 +1101,7 @@ async function verifySettingsExperience(window, js, settingsFile) {
         getComputedStyle(settings).backgroundColor === (theme === "dark" ? "rgb(31, 31, 35)" : "rgb(244, 244, 245)") &&
         getComputedStyle(content).opacity === "1";
     }, theme));
-    await writeWindowCapture(`/tmp/pibrowser-settings-${theme}.png`, window);
+    await writeWindowCapture(join(tmpdir(), `pibrowser-settings-${theme}.png`), window);
     assert(await js(() => {
       const body = document.querySelector(".settings-body");
       const group = document.querySelector(".settings-group");
@@ -1058,7 +1114,7 @@ async function verifySettingsExperience(window, js, settingsFile) {
     const body = document.querySelector(".settings-body").getBoundingClientRect();
     return body.top >= sidebar.bottom && document.querySelector(".settings-body").scrollWidth <= document.querySelector(".settings-body").clientWidth;
   }));
-  await writeWindowCapture("/tmp/pibrowser-settings-narrow-dark.png", window);
+  await writeWindowCapture(join(tmpdir(), "pibrowser-settings-narrow-dark.png"), window);
   window.setContentSize(1180, 690);
   await closeSettingsTab(js);
   await until("settings close after all edits are saved", () => js(() => !document.querySelector(".settings")));
@@ -1071,7 +1127,6 @@ async function verifySettingsExperience(window, js, settingsFile) {
 // the model each task actually announced instead of the current default. The prompt handler is
 // stubbed, so no real model or key is involved.
 async function verifyModelSwitcher(window, js, settingsFile) {
-  const { chmod } = require("node:fs/promises");
   const { ipcMain } = require("electron");
   const click = (selector) => js((selector) => document.querySelector(selector)?.click(), selector);
   const key = (key) => js((key) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })), key);
@@ -1165,9 +1220,11 @@ async function verifyModelSwitcher(window, js, settingsFile) {
 
   // A failed save keeps the previous selection on screen and in the file, with a retryable error.
   // settings.json is written through tmp+rename, so a read-only file no longer blocks the save
-  // (rename only needs the directory's write permission); the directory must be read-only instead.
-  const settingsDir = dirname(settingsFile);
-  await chmod(settingsDir, 0o555);
+  // (rename only needs the directory's write permission), and a read-only directory is not
+  // enforced on Windows. Block the atomic write's temp path with a directory instead:
+  // writeFileSync fails before the rename on every platform, and retrying succeeds once it is gone.
+  const tempSettings = `${settingsFile}.${process.pid}.tmp`;
+  await mkdir(tempSettings);
   try {
     await click("#agent-model-switcher");
     await js(() => [...document.querySelectorAll("#agent-model-switcher-menu [role='option']")].find((option) => option.dataset.value === "custom-a\nmodel-a").click());
@@ -1177,8 +1234,7 @@ async function verifyModelSwitcher(window, js, settingsFile) {
         (await switcher()).label === "Beta Model" && saved.selectedModel.providerId === "custom-b";
     });
   } finally {
-    // mkdtemp's original mode; a leftover 555 would break the profile cleanup for any failure.
-    await chmod(settingsDir, 0o700);
+    await rm(tempSettings, { recursive: true, force: true });
   }
   await click("#agent-model-switcher");
   await js(() => [...document.querySelectorAll("#agent-model-switcher-menu [role='option']")].find((option) => option.dataset.value === "custom-a\nmodel-a").click());
@@ -1225,9 +1281,13 @@ async function verifyModelSwitcher(window, js, settingsFile) {
   };
   ipcMain.handle("agent:prompt", respondWithModel);
   const listTabs = () => js(async () => await window.piBrowser.tabs.list());
-  const submit = async (text) => {
+  const submit = async (text, { modelMenuOpen = false } = {}) => {
     await js(composerSet, COMPOSER, text);
     await until("send button enables", () => js(() => !document.querySelector("button.send[aria-label='发送']").disabled));
+    if (modelMenuOpen) {
+      await click("#agent-model-switcher");
+      await until("model menu is open before submitting", () => js(() => Boolean(document.querySelector("#agent-model-switcher-menu"))));
+    }
     await js(() => document.querySelector("button.send[aria-label='发送']").click());
   };
   const firstTab = (await listTabs()).find((tab) => tab.active).id;
@@ -1267,7 +1327,20 @@ async function verifyModelSwitcher(window, js, settingsFile) {
     send({ kind: "message", text: "只有一个 400，接下来排查" });
     return Promise.resolve(multiTaskId);
   });
-  await submit("多消息任务的模型行");
+  await submit("多消息任务的模型行", { modelMenuOpen: true });
+  await until("the running conversation disables the model switcher", () => js(() => document.querySelector("#agent-model-switcher")?.disabled));
+  assert.deepEqual(await js(() => {
+    const trigger = document.querySelector("#agent-model-switcher");
+    const statusRow = document.querySelector('.agent-status-row[role="status"]');
+    return {
+      label: trigger.textContent,
+      expanded: trigger.getAttribute("aria-expanded"),
+      menuOpen: Boolean(document.querySelector("#agent-model-switcher-menu")),
+      statusTextOnly: Boolean(statusRow) && statusRow.textContent === statusRow.querySelector(".agent-status")?.textContent,
+    };
+  }), { label: "Alpha Model", expanded: "false", menuOpen: false, statusTextOnly: true });
+  await click("#agent-model-switcher");
+  assert(await js(() => !document.querySelector("#agent-model-switcher-menu")), "clicking the disabled switcher cannot open its menu");
   // The two replies of this task, in order; earlier tasks of the conversation stay out of the count.
   const multiRepliesSource = `[...document.querySelectorAll(".agent-log .entry.agent:not(.error)")].filter((el) => /^(先看一下当前标签页|只有一个 400)/.test(el.textContent))`;
   const multiReplies = () => js((source) => eval(source).map((el) => ({
@@ -1281,6 +1354,10 @@ async function verifyModelSwitcher(window, js, settingsFile) {
     const replies = await multiReplies();
     return replies.filter((el) => el.footers).length === 1 && replies[1].model.includes("任务模型 multi");
   });
+  await until("a finished conversation re-enables the switcher without reopening its menu", () => js(() => {
+    const trigger = document.querySelector("#agent-model-switcher");
+    return trigger && !trigger.disabled && trigger.getAttribute("aria-expanded") === "false";
+  }));
 
   // Browser receipts stay visible across tab switches as one quiet state row per receipt.
   const receiptTaskId = "browser-receipt-ui";
@@ -1331,6 +1408,7 @@ async function verifyModelSwitcher(window, js, settingsFile) {
   }
   await js(() => window.piBrowser.tabs.create());
   await until("another blank tab opens during the browser task", () => js(() => Boolean(document.querySelector(".agent-panel.new-tab.empty"))));
+  assert(await js(() => document.querySelector("#agent-model-switcher")?.disabled === false), "a task in the background does not disable the active draft's switcher");
   await js((id) => window.piBrowser.tabs.activate(id), firstTab);
   await until("switching back restores the stored running phase", runningReceiptIsVisible);
   sendReceipt({ kind: "browser-receipt", requestId: "receipt-review", status: "running", ...evidence });
@@ -1351,7 +1429,8 @@ async function verifyModelSwitcher(window, js, settingsFile) {
   // A receipt that never reports a result must not read as success once the task ends.
   sendReceipt({ kind: "browser-receipt", requestId: "receipt-unfinished", status: "running", ...evidence });
   await until("a new running receipt restores the composer status", runningReceiptIsVisible);
-  sendReceipt({ kind: "file", path: "/tmp/pibrowser-ai-report.txt" });
+  const revealPath = join(tmpdir(), "pibrowser-ai-report.txt");
+  sendReceipt({ kind: "file", path: revealPath });
   // A needs-handoff turn keeps no result row: the receipts carry the state and the user must act.
   // Renderer-scope check only: this synthetic done bypasses the shell's completion() classification,
   // which verify:task-browser covers on the host side.
@@ -1411,28 +1490,35 @@ async function verifyModelSwitcher(window, js, settingsFile) {
   ipcMain.removeHandler("agent:reveal");
   try {
     ipcMain.handle("agent:reveal", (_event, path) => { revealed.push(path); });
-    await click('.file-card[aria-label="在 Finder 中显示 pibrowser-ai-report.txt"]');
-    await until("the deliverable reveals its own path", async () => revealed.length === 1 && revealed[0] === "/tmp/pibrowser-ai-report.txt");
+    await click(`.file-card[aria-label="${REVEAL_ACTION} pibrowser-ai-report.txt"]`);
+    await until("the deliverable reveals its own path", async () => revealed.length === 1 && revealed[0] === revealPath);
     ipcMain.removeHandler("agent:reveal");
     ipcMain.handle("agent:reveal", async () => { throw new Error("injected reveal failure"); });
-    await click('.file-card[aria-label="在 Finder 中显示 pibrowser-ai-report.txt"]');
-    await until("a failed reveal explains the recovery in place", () => js(() => document.querySelector(".agent-action-error")?.textContent.includes("无法在 Finder 中显示 pibrowser-ai-report.txt")));
+    await click(`.file-card[aria-label="${REVEAL_ACTION} pibrowser-ai-report.txt"]`);
+    await until("a failed reveal explains the recovery in place", () => js((expected) => document.querySelector(".agent-action-error")?.textContent.includes(expected), `${REVEAL_ERROR} pibrowser-ai-report.txt`));
   } finally {
     ipcMain.removeHandler("agent:reveal");
     ipcMain.handle("agent:reveal", revealHandler);
   }
 
-  await js(() => {
-    const log = document.querySelector(".agent-log");
-    log.scrollTop = 0;
-    log.dispatchEvent(new Event("scroll"));
-  });
-  await until("scrolling up offers a return-to-bottom action", () => js(() => Boolean(document.querySelector(".jump-bottom"))));
-  await click(".jump-bottom");
-  await until("return-to-bottom restores the reading anchor and log focus", () => js(() => {
-    const log = document.querySelector(".agent-log");
-    return log.scrollHeight - log.scrollTop - log.clientHeight < 48 && document.activeElement === log;
-  }));
+  debuggerClient.attach("1.3");
+  try {
+    // Exercise the same jump even when the host prefers reduced motion.
+    await debuggerClient.sendCommand("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    await js(() => { document.querySelector(".agent-log").scrollTop = 0; });
+    await until("scrolling up offers a return-to-bottom action", () => js(() => Boolean(document.querySelector(".jump-bottom"))));
+    const jump = await js(() => {
+      const button = document.querySelector(".jump-bottom");
+      const log = button.closest(".agent-thread").querySelector(".agent-log");
+      button.click();
+      return { distance: log.scrollHeight - log.scrollTop - log.clientHeight, focused: document.activeElement === log };
+    });
+    assert(Math.abs(jump.distance) <= 1 && jump.focused, `return-to-bottom immediately restores the reading anchor and log focus: ${JSON.stringify(jump)}`);
+    await until("the return-to-bottom button disappears", () => js(() => !document.querySelector(".jump-bottom")));
+  } finally {
+    await debuggerClient.sendCommand("Emulation.setEmulatedMedia", { features: [] });
+    debuggerClient.detach();
+  }
 
   const receiptTheme = nativeTheme.themeSource;
   try {
@@ -1524,13 +1610,13 @@ async function verifyModelSwitcher(window, js, settingsFile) {
   session.fromPartition("persist:pibrowser-main").protocol.handle("https", (request) => new Response(
     "<!doctype html><meta charset=utf-8><title>replaced</title>", { headers: { "Content-Type": "text/html" } }));
   try {
-    await js(() => {
+    await js((primary) => {
       const input = document.querySelector("input[aria-label='搜索或输入网址']");
       input.focus();
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "https://tabs.example/elsewhere");
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
-    });
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ...primary, bubbles: true, cancelable: true }));
+    }, process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true });
     await until("a modified submit opens a background tab and keeps the Agent panel", async () =>
       (await listTabs()).some((tab) => tab.url === "https://tabs.example/elsewhere") &&
       await js(() => !document.getElementById("agent-sidebar").hidden));
@@ -1686,7 +1772,7 @@ async function verifyProjectSelection(window, js, profile) {
     assert.deepEqual(trustGeometry.cancel, [135, 32], `the trust modal cancel keeps Tabbit's pill size: ${JSON.stringify(trustGeometry)}`);
     assert.deepEqual(trustGeometry.confirm, [135, 32], `the trust modal confirm keeps Tabbit's pill size: ${JSON.stringify(trustGeometry)}`);
     assert.deepEqual(trustGeometry.buttons, ["取消", "信任文件夹"], `the trust modal keeps Tabbit's two actions: ${JSON.stringify(trustGeometry)}`);
-    await writeWindowCapture("/tmp/pibrowser-project-trust.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-project-trust.png"), window);
     // Cancelling the trust modal keeps the registry untouched; the trigger re-enables before focus
     // returns to it, because the trigger is disabled for the whole flow.
     await click(".project-modal-cancel");
@@ -1763,11 +1849,11 @@ async function verifyProjectSelection(window, js, profile) {
     nativeTheme.themeSource = "light";
     await until("project picker light screenshot", () => js(() => matchMedia("(prefers-color-scheme: light)").matches));
     await settle();
-    await writeWindowCapture("/tmp/pibrowser-project-picker-light.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-project-picker-light.png"), window);
     nativeTheme.themeSource = "dark";
     await until("project picker dark screenshot", () => js(() => matchMedia("(prefers-color-scheme: dark)").matches && Boolean(document.querySelector(".project-switcher .settings-select-menu"))));
     await settle();
-    await writeWindowCapture("/tmp/pibrowser-project-picker-dark.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-project-picker-dark.png"), window);
     nativeTheme.themeSource = originalTheme;
     await key("Escape");
     await until("Escape closes the project menu after the screenshots", () => js((trigger) =>
@@ -1878,7 +1964,7 @@ async function verifyProjectSelection(window, js, profile) {
     });
     const historyRows = [
       { id: "history-project-saved", title: "已保存项目会话", updatedAt: new Date().toISOString(), turnCount: 1, mode: "local", latestOutcome: "done", starred: false,
-        sessionFile: "/tmp/history-project-saved.jsonl", projectId: historyProject.id, projectName: historyProject.name, projectPath: historyProject.path },
+        sessionFile: join(tmpdir(), "history-project-saved.jsonl"), projectId: historyProject.id, projectName: historyProject.name, projectPath: historyProject.path },
       { id: "history-project-standalone", title: "未保存项目会话", updatedAt: new Date().toISOString(), turnCount: 1, mode: "local", latestOutcome: "done", starred: false,
         projectId: historyProject.id, projectName: historyProject.name, projectPath: historyProject.path },
     ];
@@ -1958,7 +2044,7 @@ async function verifyProjectSelection(window, js, profile) {
     assert.deepEqual(managerGeometry.action, [32, 32], `card actions keep 32x32 circles: ${JSON.stringify(managerGeometry)}`);
     assert.equal(managerGeometry.countText, "0 个本地任务", `the card counts local tasks: ${JSON.stringify(managerGeometry)}`);
     await js(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await writeWindowCapture("/tmp/pibrowser-project-manager.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-project-manager.png"), window);
 
     // Search: 搜索我的项目 swaps in a pill field that filters by name or folder; Esc restores the button.
     await click('[aria-label="搜索我的项目"]');
@@ -1985,7 +2071,7 @@ async function verifyProjectSelection(window, js, profile) {
     }, canonical));
     // Typing a folder path fragment (the profile folder above the project) finds the project too
     // (Tabbit's 搜索项目或文件夹 searches names and paths; the parent segment is not in the name).
-    const folderFragment = canonical.split("/").slice(-2, -1)[0] ?? "";
+    const folderFragment = basename(dirname(canonical));
     assert.ok(folderFragment.length > 0 && !"selected-project".includes(folderFragment.toLowerCase()), "the test picks a path-only fragment");
     await setSearch(folderFragment);
     await until("search also matches the folder path, not only the project name", () => js(() => {
@@ -2212,7 +2298,7 @@ async function verifyNewTabWindow(window, js) {
       activeMode.color === "rgba(255, 255, 255, 0.75)" && activeMode.background === "rgba(0, 0, 0, 0)" &&
       idleMode.color === "rgba(255, 255, 255, 0.45)" && model.color === "rgba(255, 255, 255, 0.6)";
   }), "the new-tab composer toolbar follows Tabbit's neutral control colors");
-  await writeWindowCapture("/tmp/pibrowser-new-tab-window-dark.png", window);
+  await writeWindowCapture(join(tmpdir(), "pibrowser-new-tab-window-dark.png"), window);
   window.setContentSize(640, 600);
   await until("narrow new-tab composer stays within the window", () => js(() => {
     const composer = document.querySelector(".agent-panel.new-tab.empty .agent-input");
@@ -2220,7 +2306,7 @@ async function verifyNewTabWindow(window, js) {
     return rect.left >= 0 && rect.right <= innerWidth && composer.scrollWidth <= composer.clientWidth &&
       Math.round(rect.height) === 120 && document.documentElement.scrollWidth === innerWidth;
   }));
-  await writeWindowCapture("/tmp/pibrowser-new-tab-window-narrow-dark.png", window);
+  await writeWindowCapture(join(tmpdir(), "pibrowser-new-tab-window-narrow-dark.png"), window);
   console.log("PASS: new tab full-window and narrow layouts keep one composer without overflow");
   await verifyNewTabMark(window, js);
   await verifyNewTabComposerActions(window, js);
@@ -2958,7 +3044,7 @@ async function verifyTabInteractions(window, js) {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...keys }));
     }, [text, held]);
     const enterBefore = await tabs();
-    await typeAddress("tabs.example/typed", { metaKey: true });
+    await typeAddress("tabs.example/typed", process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true });
     await until("Cmd-Enter in the address bar opens a background tab", async () => {
       const list = await tabs();
       const typed = list.find((tab) => tab.url === "https://tabs.example/typed");
@@ -2968,7 +3054,7 @@ async function verifyTabInteractions(window, js) {
       focused: document.activeElement?.matches(".omnibox input"),
       value: document.querySelector(".omnibox input").value,
     }));
-    assert(keptEdit.focused && await window.webContents.isFocused(), "Cmd-Enter keeps the keyboard with the address bar");
+    assert(keptEdit.focused && await window.webContents.isFocused(), `Cmd-Enter keeps the keyboard with the address bar (${await diagState()})`);
     assert.equal(keptEdit.value, "tabs.example/typed", "Cmd-Enter keeps the typed text for the next open");
     // The background view's attach may hand the focus off and back again: the retention must hold
     // after that settles, not only in the instant sampled above.
@@ -3271,8 +3357,8 @@ async function verifyCrowdedTabs(window, js, dragTab) {
     // Start at the first tab so the numeric shortcut has to cross the viewport.
     await js((id) => window.piBrowser.tabs.activate(id), first.id);
     await until("the first tab is selected before the keyboard checks", () => js((id) => document.querySelector(".strip-tab.active")?.dataset.tabId === id, first.id));
-    await js(() => document.querySelector(".omnibox input").dispatchEvent(new KeyboardEvent("keydown", { key: "9", metaKey: true, bubbles: true, cancelable: true })));
-    await until("Cmd-9 selects and reveals the rightmost tab", async () =>
+    await js((primary) => document.querySelector(".omnibox input").dispatchEvent(new KeyboardEvent("keydown", { key: "9", ...primary, bubbles: true, cancelable: true })), process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true });
+    await until("Cmd-9 / Ctrl-9 selects and reveals the rightmost tab", async () =>
       await js(() => document.querySelector(".strip-tab:last-child")?.classList.contains("active")) && await topFits());
     const rightmost = await js(() => document.querySelector(".strip-tab:last-child").dataset.tabId);
     const wheel = await js(() => {
@@ -3517,10 +3603,10 @@ async function verifyShellUi(window, js) {
   await until("dragging the edge follows the pointer", async () => await columnWidth() === 360);
   await until("the column width persists in settings", async () => JSON.parse(await readFile(join(app.getPath("userData"), "settings.json"), "utf8")).historyColumnWidth === 360);
   // The column opens on the 本机 filter (the profile default), so the row-menu fixture is a local chat.
-  const historyFixture = [{ id: "shell-menu-row", title: "侧栏菜单测试", updatedAt: new Date().toISOString(), turnCount: 1, mode: "local", latestOutcome: "done", starred: false, sessionFile: "/tmp/shell-menu-row.jsonl" }];
+  const historyFixture = [{ id: "shell-menu-row", title: "侧栏菜单测试", updatedAt: new Date().toISOString(), turnCount: 1, mode: "local", latestOutcome: "done", starred: false, sessionFile: join(tmpdir(), "shell-menu-row.jsonl") }];
   window.webContents.ipc.handle("history:list", () => historyFixture);
   window.webContents.ipc.handle("history:rename", () => ({}));
-  window.webContents.ipc.handle("history:delete", () => ({ sessionFile: "/tmp/shell-menu-row.jsonl" }));
+  window.webContents.ipc.handle("history:delete", () => ({ sessionFile: join(tmpdir(), "shell-menu-row.jsonl") }));
   try {
     await click('.history-head button[aria-label="刷新列表"]');
     await until("a stored conversation renders the row more trigger", () => js(() => Boolean(document.querySelector(".history-column .history-item .history-more"))));
@@ -3903,10 +3989,10 @@ async function verifyShellUi(window, js) {
       return matchMedia("(prefers-color-scheme: light)").matches &&
         chip.getBoundingClientRect().width <= 160 && editor.scrollWidth <= editor.clientWidth + 1;
     }));
-    await writeWindowCapture("/tmp/pibrowser-selection-quote-light.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-selection-quote-light.png"), window);
     await js(() => window.piBrowser.settings.setTheme("dark"));
     await until("the dark quote chip is ready for hover", () => js(() => matchMedia("(prefers-color-scheme: dark)").matches));
-    await writeWindowCapture("/tmp/pibrowser-selection-quote-dark.png", window);
+    await writeWindowCapture(join(tmpdir(), "pibrowser-selection-quote-dark.png"), window);
     const quotePoint = await js(() => {
       const rect = document.querySelector(".agent-panel .quote-chip").getBoundingClientRect();
       return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
@@ -4162,10 +4248,13 @@ async function verifyShellUi(window, js) {
     await until("panel drag state clears on release", () => js(() => !document.querySelector(".panel-resizer").classList.contains("dragging") &&
       !document.body.classList.contains("panel-dragging")));
   } finally { window.webContents.debugger.detach(); }
+  // CSS rects can be fractional at non-integer display scales (e.g. 150% on Windows), while
+  // Electron's native view bounds stay whole DIPs; compare geometry with a sub-pixel tolerance.
   const panelAligned = (width, max) => js((width, max, pageRight) => {
     const sidebar = document.querySelector(".sidebar").getBoundingClientRect();
     const grip = document.querySelector(".panel-resizer");
-    return sidebar.width === width && sidebar.left === pageRight && Number(grip.getAttribute("aria-valuemax")) === max;
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    return near(sidebar.width, width) && near(sidebar.left, pageRight) && Number(grip.getAttribute("aria-valuemax")) === max;
   }, width, max, page.getBounds().x + page.getBounds().width);
   await js(() => window.piBrowser.shell.setPanelWidth(344));
   await until("sidebar restores its normal width", () => panelAligned(344, 708));
@@ -4173,9 +4262,13 @@ async function verifyShellUi(window, js) {
   await until("the main process clamps a width above 60%", () => panelAligned(708, 708));
   assert(await panelAligned(708, 708), "the main process and native page share the clamped width");
   window.setContentSize(801, 690);
-  await until("narrower windows clamp the sidebar and native view together", () => panelAligned(480, 480));
+  // Non-integer display scales round setContentSize to a nearby DIP width (801 -> 802 at 150%),
+  // so derive the 60% clamp from the actual content bounds instead of hard-coding 480.
+  const narrowMax = Math.floor(window.getContentBounds().width * 0.6);
+  await until("narrower windows clamp the sidebar and native view together", () => panelAligned(narrowMax, narrowMax));
   window.setContentSize(1180, 690);
-  await until("growing the window restores the preferred width", () => panelAligned(708, 708));
+  const grownMax = Math.floor(window.getContentBounds().width * 0.6);
+  await until("growing the window restores the preferred width", () => panelAligned(grownMax, grownMax));
   await js(() => window.piBrowser.shell.setPanelWidth(344));
   await until("sidebar returns to its working width", () => panelAligned(344, 708));
   // The shell toggle animates native page bounds and the React sidebar together. Check a frame in
@@ -4522,7 +4615,10 @@ async function verifyAgentScrolling(window, js) {
     // B-014 (re-measured 2026-12-14 on Tabbit 2.0.50): the step list draws a 1px left rule, and the
     // run body keeps its height cap so a long task stays inside the panel.
     const body = document.querySelector(".tool-run-body");
-    return Boolean(body) && getComputedStyle(body).maxHeight === "384px" && getComputedStyle(body).borderLeftWidth === "1px";
+    // Fractional display scales snap a 1px CSS border to one device pixel (0.667px at 150%).
+    const border = body ? getComputedStyle(body).borderLeftWidth : "";
+    return Boolean(body) && getComputedStyle(body).maxHeight === "384px" &&
+      getComputedStyle(body).borderLeftStyle === "solid" && Math.abs(parseFloat(border) - 1) <= 0.5;
   }));
   await js(() => {
     [...document.querySelectorAll(".tool-run-head")].find((head) => head.textContent.includes("读取文件 ×2"))?.click();
@@ -4747,7 +4843,7 @@ async function verifyMarkdownBlocks(window, js) {
 // above the tab view. The shell keeps the rows, the keyboard and the focus; the view only reports
 // pointer intent, and stale reports about replaced rows are dropped.
 async function verifyOmniboxSuggestions(window, js) {
-  const pageUrl = `file://${join(__dirname, "pages", "tab-a.html")}`;
+  const pageUrl = pathToFileURL(join(__dirname, "pages", "tab-a.html")).href;
   await js((url) => window.piBrowser.tabs.create(url), pageUrl);
   // Earlier sections end with their tab back on this page; such a leftover would already be a second
   // tab at the same address, so the first rows would offer the switch button this scenario opens with
@@ -4932,8 +5028,10 @@ async function verifyOmniboxSuggestions(window, js) {
       await js(() => document.querySelector(".omnibox input").value === "pibrowser"));
 
     await type("oa");
-    const closed = (label) => until(label, async () => !suggestionView()?.getVisible() &&
-      await js(() => document.querySelector(".omnibox input").getAttribute("aria-expanded") === "false" && document.querySelector(".omnibox input").value !== "oa"));
+    const restored = (value) => js((value) => {
+      const input = document.querySelector(".omnibox input");
+      return document.activeElement !== input && input.getAttribute("aria-expanded") === "false" && input.value === value;
+    }, value);
     const reopen = async () => {
       await type("oa");
       await until("suggestions reopen once the text changes", async () => suggestionView()?.getVisible());
@@ -4955,10 +5053,34 @@ async function verifyOmniboxSuggestions(window, js) {
       return null;
     });
     assert(blank, "the chrome has an empty spot to click");
-    assert.equal(await js((selector) => getComputedStyle(document.querySelector(selector)).getPropertyValue("-webkit-app-region"), blank.selector), "no-drag",
-      "drag regions take clicks while the suggestions show");
-    window.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, x: blank.x, y: blank.y });
-    window.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, x: blank.x, y: blank.y });
+    const clickChrome = () => {
+      window.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, x: blank.x, y: blank.y });
+      window.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, x: blank.x, y: blank.y });
+    };
+    const clickPage = () => {
+      page.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, x: 20, y: pageBounds.height - 20 });
+      page.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, x: 20, y: pageBounds.height - 20 });
+    };
+    const dragRegion = () => js((selector) => getComputedStyle(document.querySelector(selector)).getPropertyValue("-webkit-app-region"), blank.selector);
+    await js(() => document.querySelector(".omnibox input").blur());
+    await until("the address bar exits editing before the click-away checks", async () => !(await focusedInput()) && !suggestionView()?.getVisible() && await dragRegion() === "drag");
+    const defaultAddress = await js(() => document.querySelector(".omnibox input").value);
+    const closed = (label) => until(label, async () => !suggestionView()?.getVisible() && await restored(defaultAddress));
+    const focusAddress = async () => {
+      window.webContents.focus();
+      await js(() => document.querySelector(".omnibox input").focus());
+      await until("the address bar is focused without suggestions", async () => await focusedInput() && !suggestionView()?.getVisible());
+    };
+    await focusAddress();
+    assert.equal(await dragRegion(), "no-drag", "empty chrome takes clicks even before typing");
+    clickChrome();
+    await closed("clicking empty chrome blurs the address bar before typing");
+    await focusAddress();
+    clickPage();
+    await closed("clicking the native page blurs the address bar before typing");
+    await focusAddress();
+    await reopen();
+    clickChrome();
     await closed("clicking an empty chrome area closes the suggestions and restores the page URL");
     assert.equal(await js((selector) => getComputedStyle(document.querySelector(selector)).getPropertyValue("-webkit-app-region"), blank.selector), "drag",
       "the window can be dragged again once the suggestions are closed");
@@ -4968,8 +5090,7 @@ async function verifyOmniboxSuggestions(window, js) {
     assert.equal(await js(() => document.querySelector(".omnibox input").value), "oa", "a visit matching inside its address does not fill the field");
     await reopen();
     // A press on the page reaches the main process before the page, which reports it to the shell.
-    page.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, x: 20, y: pageBounds.height - 20 });
-    page.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, x: 20, y: pageBounds.height - 20 });
+    clickPage();
     await closed("a click on the page closes the suggestions");
 
     await reopen();

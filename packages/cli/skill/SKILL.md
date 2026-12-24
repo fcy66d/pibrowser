@@ -15,14 +15,10 @@ every run has exactly the permissions of the app's own local tasks.
 Use the installed launcher: `~/.local/bin` is often not on `PATH`. If its directory is on `PATH`,
 `pibrowser-cli` is equivalent.
 
-On Windows use PowerShell. The launcher is `$HOME\.local\bin\pibrowser-cli.cmd`.
-Set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` before piping non-ASCII JavaScript in Windows PowerShell.
-
-```powershell
-$cli = "$HOME\.local\bin\pibrowser-cli.cmd"
-& $cli ensure-running
-& $cli diagnose
-```
+On Windows the launcher is `%USERPROFILE%\.local\bin\pibrowser-cli.cmd`. In PowerShell, invoke
+it with `& "$env:USERPROFILE\.local\bin\pibrowser-cli.cmd"` and pipe the script on stdin (for
+example with `@' ... '@ | & "$env:USERPROFILE\.local\bin\pibrowser-cli.cmd" nodejs ...`); in
+cmd.exe use `"%USERPROFILE%\.local\bin\pibrowser-cli.cmd"`.
 
 ```bash
 pibrowser_cli="$HOME/.local/bin/pibrowser-cli"

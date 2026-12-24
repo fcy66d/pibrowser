@@ -18,10 +18,10 @@ export type CustomAuthStyle = "x-api-key" | "bearer";
 export interface CustomModelConfig {
   id: string;
   name?: string;
-  /** Positive integers; defaults and limits are enforced where the config is validated. */
+  /** Positive integer; defaults to 600,000 tokens. */
   contextWindow?: number;
   maxTokens?: number;
-  /** Input modalities; defaults to `["text"]`. */
+  /** Input modalities; defaults to `["text", "image"]`. */
   input?: ("text" | "image")[];
 }
 
@@ -343,7 +343,11 @@ export interface AgentTranslateBatch {
   requestId: string;
   providerId?: string;
   modelId?: string;
+  sourceLanguage?: string;
   targetLanguage: string;
+  stream?: true;
+  explanation?: { context: string };
+  glossary?: Array<{ source: string; translation: string; note: string }>;
   /** The page the paragraphs come from; context for the model only. */
   page: { title: string; url: string };
   /** Paragraphs in document order. The result has exactly this many entries. */
@@ -364,6 +368,12 @@ export interface AgentTranslateBatchResult {
   ok: boolean;
   translations?: string[];
   error?: string;
+}
+
+export interface AgentTranslateBatchProgress {
+  type: "translate.batch.progress";
+  requestId: string;
+  translations: string[];
 }
 
 /** Asks the worker for the offline built-in catalog. The response is cached by the main process. */
@@ -436,6 +446,8 @@ export type AgentEvent =
   | { kind: "text_delta"; delta: string }
   /** Thinking text as it streams; transient (never persisted) and superseded by the final `thinking`. */
   | { kind: "thinking_delta"; delta: string }
+  /** The current reasoning block stopped streaming; the assistant message may still be in progress. */
+  | { kind: "thinking_end" }
   /** A site in the user's blocklist was refused. */
   | { kind: "blocked"; callId: string; host: string }
   /** A file was produced for the user. */
@@ -493,6 +505,7 @@ export type AgentToHost =
   | { type: "modelCatalog.discoverResult"; requestId: number; result: DiscoverModelsResult }
   | AgentSteerResult
   | AgentTranslateBatchResult
+  | AgentTranslateBatchProgress
   | AgentConversationsReleased
   /** `id` is the prompt the event belongs to (ADR 0020); null only outside any prompt. */
   | { type: "event"; id: number | null; event: AgentEvent };

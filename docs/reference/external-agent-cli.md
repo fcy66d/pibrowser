@@ -4,8 +4,9 @@
 
 ## 通道与凭据
 
-- PI 浏览器主进程启动时创建随机 Unix socket（macOS）或命名管道（Windows，`transport` 为 `named_pipe`）与每次启动新生成的 token。
-- 端点元数据写用户数据目录 `LocalAgent/endpoint.json`（POSIX 权限为 `0600`，Windows 继承用户配置目录权限，每次启动轮换）：
+- PI 浏览器主进程启动时创建随机本地控制通道（macOS / Linux 为 `0700` 临时目录下的 unix socket；Windows 为每次启动随机命名的 named pipe `\\.\pipe\pibrowser-<hex32>`）与每次启动新生成的 token。Windows named pipe 没有文件系统条目，因此不创建/清理临时目录；随机管道名区分实例，token 用于应用层鉴权，端点文件位于当前用户的 Electron 用户数据目录（`%APPDATA%\PI 浏览器\LocalAgent\endpoint.json`）。
+- Windows 的每个管道实例在创建时启用 `PIPE_REJECT_REMOTE_CLIENTS`。仅本机连接可进入 token 校验。辅助进程不可用时不发布端点，启动后异常退出则撤下端点。见 [ADR 0039](../adr/0039-windows-local-cli-pipe.md)。
+- 端点元数据写用户数据目录 `LocalAgent/endpoint.json`（macOS/Linux `0600`，每次启动轮换）：
 
 ```json
 {
@@ -17,6 +18,8 @@
   "version": 1
 }
 ```
+
+Windows 上 `address` 为 `\\.\pipe\pibrowser-<hex32>`、`transport` 为 `"named_pipe"`；其余字段相同。CLI 与主进程按 `endpoint.json` 的固定路径读取并直接传给 Node 本地连接，接入方不需要区分两种传输。
 
 - CLI 按固定路径读取该文件，Bearer token 鉴权；无文件时按 `control-plane.json` 与 pid 存活区分未运行/开关关闭/未发布端点，`ensure-running` 可启动浏览器并等待端点就绪。
 - 帧协议：newline-delimited JSON（NDJSON）双向流，一请求一回帧。单帧（一行）上限 1,048,576 个 UTF-16 码元（ASCII 下为 1 MiB）；超限时服务端返回 `CLI_INVALID_ARGUMENT`（`Frame exceeds the maximum size.`）并关闭连接。
@@ -76,26 +79,17 @@
 - `nodejs` / `claim` 首次开新任务时预开一个隐式任务首页（对齐 Tabbit 的 implicitPage），首个脚本可以直接使用 `page`；`diagnose` 不开页（见 ExecPlan 12 节真机验收）。
 - 任务 REPL 注入 `writeArtifact(name, data, encoding?)`，在任务 artifact 目录创建并写入文本或二进制交付物；`name` 可带相对子目录（如 `data/books.csv`，不接受绝对路径与 `..`），`artifactPath(name)` 仅返回该路径。另注入 `fetchPage(url, {as, savePath, maxBytes, page?})`：在所选页面的上下文发 GET（继承 cookie、CORS/CSP、按页面解析相对地址），返回 `{ok, status, url, contentType, bytes, headers, text|json|path}`；HTTP 错误返回 `ok:false`，网络、解析与大小失败抛错；`as:"file"` 需 `savePath: artifactPath(name)` 且不覆盖已有文件。该连接不产生 Playwright download 事件，下载链接应读 `href` 或网络日志后用 `fetchPage` 取值。另注入 `agentLabel(text)`：为本脚本里紧接着的一个指针或键盘动作（含 locator 动作）写一句 3–6 词的说明，浏览器会在网页内的 Agent 光标旁显示它（ADR 0038）；`page.mouse` 的 `click / move / down / up` 也接受 `{ label }` 选项（`wheel` 为第三个参数）。不写标签时浏览器按动作类型显示动词。
 - 一个标签页同一时间只归一个任务（与面板任务共认领池）；认领页不可关闭、用户导航即归还。
-- 任务 90 秒空闲过期（与 REPL 死线参数同预算）。
+- 从任务打开或脚本队列清空开始计时，连续 90 秒没有排队或运行的脚本时，任务自动结束并释放标签页占用，保留标签页与回执。查询回执和任务状态不延长空闲时间。
 - 浏览器重启 = 旧任务全部失效；CLI 必须报错而非挂起：连接被提前关闭、响应不可解析或在客户端等待预算内无响应时退出 2 并报 `CLI_TRANSPORT_ERROR`（结果未知，禁自动重放）；续跑走「diagnose → 新任务认领」。客户端等待预算：`nodejs`/`receipt` 为服务端等待预算 + 15s 宽限，`finish` 120s，其余控制命令 30s。
 - 同一任务的并发帧按 host 分配的 `callId` 关联回执，互不覆盖：被中断或仍在运行的旧帧晚到结果不会结算新帧的等待；客户端断开后其它连接继续正常服务。
 
 ## 安装与启动器
 
 - `apps/desktop` 构建时由 `scripts/build-cli.mjs` 把 CLI 入口与 `skill/` 打成 `out/cli/pibrowser-cli.js` 与 `out/skill/`（打包后在 `Resources/cli/` 与 `Resources/skill/`）。
-- 开关打开时（启动及每次保存设置）主进程在 `~/.local/bin` 写入 `pibrowser-cli`（Windows 为 `pibrowser-cli.cmd`）：用 Electron 的 Node 模式（`ELECTRON_RUN_AS_NODE=1`）运行应用自带的 CLI 产物，因此不需要系统 Node，也不依赖 `~/.local/bin` 在 PATH 中；启动器同时导出 `PI_BROWSER_APP_EXECUTABLE`（开发态另导出 `PI_BROWSER_APP_PATH`），供 `ensure-running` 在浏览器未运行时拉起应用。内容未变时不重写，不会覆盖缺少托管标记的同名文件。
+- 开关打开时（启动及每次保存设置）主进程把启动器写入 `~/.local/bin`：macOS / Linux 为可执行 POSIX shell 脚本 `pibrowser-cli`，Windows 为批处理脚本 `pibrowser-cli.cmd`（`%USERPROFILE%\.local\bin\pibrowser-cli.cmd`）。两者都用 Electron 的 Node 模式（`ELECTRON_RUN_AS_NODE=1`）运行应用自带的 CLI 产物，因此不需要系统 Node，也不依赖 `~/.local/bin` 在 PATH 中；启动器同时导出 `PI_BROWSER_APP_EXECUTABLE`（开发态另导出 `PI_BROWSER_APP_PATH`），供 `ensure-running` 在浏览器未运行时拉起应用。Windows `.cmd` 以 UTF-8 写入并在脚本内切换、恢复调用方控制台代码页，以支持含中文（如 `PI 浏览器`）的安装路径；`%*` 原样转发参数。内容未变时不重写，带托管标记的文件不会被同名用户文件覆盖。
 - 设置页「外部 Agent 命令行」开关下方显示启动器路径、是否已安装及验证命令（`"<路径>" --help`）。`PI_BROWSER_CLI_BIN_DIR` 可覆盖安装目录（测试用）。
 - 开关状态写入 `<userData>/LocalAgent/control-plane.json`（`enabled` / `browserPid`），浏览器退出时删除，供 CLI 区分「浏览器未运行」「开关关闭」与「已开启但未发布端点」。
-
-Windows 版默认从 `%APPDATA%\PI 浏览器` 读取配置，`PI_BROWSER_USER_DATA` 可覆盖此路径。在 PowerShell 中验证连接并按需安装 Skill。
-
-```powershell
-$cli = "$HOME\.local\bin\pibrowser-cli.cmd"
-& $cli --help
-& $cli ensure-running
-& $cli diagnose
-& $cli skill install
-```
+- CLI 的 `defaultUserData()` 按平台解析 Electron 用户数据根：macOS 为 `~/Library/Application Support/PI 浏览器`，Windows 为 `%APPDATA%\PI 浏览器`，Linux 为 `$XDG_CONFIG_HOME` 或 `~/.config` 下的 `PI 浏览器`；`PI_BROWSER_USER_DATA` 仍可显式覆盖。
 
 ## 已知限制（一期）
 
@@ -104,13 +98,22 @@ $cli = "$HOME\.local\bin\pibrowser-cli.cmd"
 
 ## Skill 包（`~/.agents/skills/pibrowser`）
 
-- 设置页「AI 与 Agent → Agent → 外部 Agent 命令行」开关默认关；开启后启动控制面并安装/刷新 `~/.local/bin/pibrowser-cli` 启动器，关闭只停控制面（启动器保留）；`pibrowser-cli skill install` 独立安装 Skill 包。
-- SKILL.md 短主文档 + `references/{cli,recovery}.md` 分层按需读 + `agents/openai.yaml` 宿主元数据；示例用 `~/.local/bin/pibrowser-cli` 完整路径，不假设 `~/.local/bin` 在 PATH 中。
+- 设置页「AI 与 Agent → Agent → 外部 Agent 命令行」开关默认关；开启后启动控制面并安装/刷新启动器（macOS/Linux `~/.local/bin/pibrowser-cli`，Windows `~/.local/bin/pibrowser-cli.cmd`），关闭只停控制面（启动器保留）；`pibrowser-cli skill install` 独立安装 Skill 包。
+- SKILL.md 短主文档 + `references/{cli,recovery}.md` 分层按需读 + `agents/openai.yaml` 宿主元数据；示例用完整路径，不假设 `~/.local/bin` 在 PATH 中；Windows 使用 `%USERPROFILE%\.local\bin\pibrowser-cli.cmd`。
 - 文件由应用托管，更新整体替换，带应用管理标记（勿手改）。
 - 安装显式：设置页开关（默认关）只管控制面启停；Skill 包经 `pibrowser-cli skill install`；不自动铺宿主目录，卸载拒绝删非托管同名目录。
 
 ## 验证
 
+Windows x64 构建、开发和单测使用系统自带的 .NET Framework 4.x 编译器构建 `local-cli-pipe.exe`。安装包已包含该文件。
+
+在允许本机 SMB 回环的 Windows 测试机上，PowerShell 中执行以下命令。测试先确认同一条 SMB 路径能打开普通临时管道，再要求 CLI 管道在连接时返回拒绝访问。实际启动器执行 `diagnose` 后还会复测新实例。若对照管道无法打开，测试失败，不视为通过。
+
+```powershell
+$env:PI_BROWSER_VERIFY_SMB = "1"
+pnpm verify:external-cli
+```
+
 - 单测：`pnpm test`（cli-service / cli-protocol / pibrowser-cli / cli-task / cli-skill / cli-install / browser-error-hints 七组）。
-- 端到端：`pnpm verify:external-cli`（真实 Electron 壳 + socket + 命令全链路，覆盖启动器安装与运行、ensure-running、隐藏任务页点击、popup、artifact 写入、动态 import、orphan rejection、同任务并发帧与跨调用变量生命周期、Playwright 错误 Hint 与轻量 diagnose，无需模型与 Key）。
+- 端到端：`pnpm verify:external-cli`（真实 Electron 壳 + 本地控制通道（unix socket / Windows named pipe）+ 命令全链路，覆盖启动器安装与运行、ensure-running、隐藏任务页点击、popup、artifact 写入、动态 import、orphan rejection、同任务并发帧与跨调用变量生命周期、Playwright 错误 Hint 与轻量 diagnose，无需模型与 Key）。
 - CLI 任务回执目录：用户数据目录 `cli-tasks/<任务名>/browser-receipts.jsonl`（CLI 任务无任务记录，journal 按名存档）；任务名先清洗为单个路径段，需要改写时再附原名 8 位摘要，使 `a b` 与 `a/b` 这类清洗后同形的名字各有独立目录；journal 不写入截图 base64（回执字段保留）。

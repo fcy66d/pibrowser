@@ -1,14 +1,15 @@
-// External Agent CLI control plane (ADR 0028): one local IPC endpoint per app lifetime, token-gated,
-// newline-delimited JSON frames. The service only authenticates, frames and routes — every
-// browser task is answered by a delegate the owner injects, keeping the main process a thin
-// orchestrator. No business logic lives here.
+// External Agent CLI control plane (ADR 0028): one local socket per app lifetime (a unix socket,
+// or a named pipe on Windows), token-gated, newline-delimited JSON frames. The service only
+// authenticates, frames and routes — every browser task is answered by a delegate the owner
+// injects, keeping the main process a thin orchestrator. No business logic lives here.
 
 import { timingSafeEqual } from "node:crypto";
-import { randomUUID } from "node:crypto";
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server } from "node:net";
+import type { Duplex } from "node:stream";
 import { join } from "node:path";
 import type { CliFrame } from "@pibrowser/agent-core/cli";
-import { createRuntimeDir, ENDPOINT_DIR, ENDPOINT_FILE, removeEndpoint, writeEndpoint } from "./cli-endpoint";
+import { createControlChannel, ENDPOINT_DIR, ENDPOINT_FILE, removeEndpoint, writeEndpoint } from "./cli-endpoint";
+import { WindowsCliPipe } from "./windows-cli-pipe";
 import { validateClaims, validateEffect, validateTaskName } from "./cli-validate";
 
 /** A frame longer than this is refused and its connection closed. Frames stay small except for
@@ -27,10 +28,12 @@ export interface CliServiceOptions {
   userData: string;
   browserPid: number;
   delegate: CliServiceDelegate;
+  cliDir?: string;
+  onFailure?: (error: Error) => void;
 }
 
 interface ConnectionState {
-  socket: Socket;
+  socket: Duplex;
   buffer: string;
   authed: boolean;
 }
@@ -38,8 +41,8 @@ interface ConnectionState {
 export class CliService {
   private readonly options: CliServiceOptions;
   private readonly connections = new Set<ConnectionState>();
-  private server?: Server;
-  private runtimeDir?: { dir: string; remove: () => void };
+  private server?: Server | WindowsCliPipe;
+  private closeChannel?: () => void;
   private starting?: Promise<void>;
   private cancelStart?: () => void;
 
@@ -62,19 +65,24 @@ export class CliService {
   }
 
   private async listen(): Promise<void> {
-    const runtimeDir = process.platform === "win32" ? undefined : createRuntimeDir();
-    this.runtimeDir = runtimeDir;
-    const socketPath = runtimeDir ? join(runtimeDir.dir, "runtime.sock") : "\\\\.\\pipe\\pibrowser-" + randomUUID();
-    const server = createServer((socket) => this.accept(socket));
+    const channel = createControlChannel();
+    this.closeChannel = channel.close;
+    const accept = (socket: Duplex) => this.accept(socket);
+    const server = channel.transport === "named_pipe" ? new WindowsCliPipe(accept, this.options.cliDir) : createServer(accept);
     this.server = server;
     try {
       await new Promise<void>((resolve, reject) => {
         this.cancelStart = () => reject(new Error("CLI control plane stopped before listening"));
-        server.once("error", reject);
-        server.listen(socketPath, resolve);
+        server.on("error", (error: Error) => {
+          if (this.server !== server) return;
+          if (!this.token) return reject(error);
+          this.stop();
+          this.options.onFailure?.(error);
+        });
+        server.listen(channel.address, resolve);
       });
       if (this.server !== server) throw new Error("CLI control plane stopped before publishing its endpoint");
-      this.token = writeEndpoint(this.options.userData, socketPath, this.options.browserPid).token;
+      this.token = writeEndpoint(this.options.userData, channel.address, this.options.browserPid, channel.transport).token;
     } catch (error) {
       // stop() may already have closed this server and a newer start may own the endpoint.
       if (this.server === server) this.stop();
@@ -86,7 +94,7 @@ export class CliService {
 
   private token = "";
 
-  private accept(socket: Socket): void {
+  private accept(socket: Duplex): void {
     const state: ConnectionState = { socket, buffer: "", authed: false };
     this.connections.add(state);
     socket.on("data", (chunk: string) => this.onData(state, chunk));
@@ -117,7 +125,11 @@ export class CliService {
       if (!line.trim()) continue;
       let frame: CliFrame;
       try {
-        frame = JSON.parse(line) as CliFrame;
+        const parsed: unknown = JSON.parse(line);
+        // A raw socket client can send any JSON value; a primitive or array is not a frame and
+        // reading `.type` off null would throw out of the socket handler.
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a frame object");
+        frame = parsed as CliFrame;
       } catch {
         this.write(state, { type: "response", id: -1, ok: false, error: "CLI_INVALID_ARGUMENT", message: "Malformed JSON frame." });
         continue;
@@ -167,8 +179,8 @@ export class CliService {
     }
     try {
       // Every command that names a task requires one; diagnose alone treats it as optional. The
-      // frame comes from a unix socket, so a missing task is refused here rather than reaching the
-      // bridge as undefined.
+      // frame comes over the token-gated local control channel, so a missing task is refused
+      // here rather than reaching the bridge as undefined.
       if (frame.command === "diagnose") {
         if ("task" in frame) validateTaskName(frame.task);
       } else validateTaskName(frame.task);
@@ -200,9 +212,9 @@ export class CliService {
     this.server?.close();
     this.server = undefined;
     this.token = "";
-    const runtimeDir = this.runtimeDir;
-    this.runtimeDir = undefined;
+    const closeChannel = this.closeChannel;
+    this.closeChannel = undefined;
     removeEndpoint(this.options.userData);
-    runtimeDir?.remove();
+    closeChannel?.();
   }
 }

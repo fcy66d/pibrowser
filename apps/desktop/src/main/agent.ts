@@ -10,7 +10,7 @@ import { type AgentEvent, type AgentFork, type AgentMode, type AgentSettings, ty
 import { DEFAULT_AGENT_MODE, type AgentState, type ProjectRef, type PromptImage, type PromptReference, type TaskOutcome, type TranslateBatchOutcome, type TranslateBatchRequest, type TranslateBatchResult } from "../shared/ipc";
 import type { TabManager } from "./tabs";
 import type { TaskStore } from "./task-store";
-import { blockedTaskHost } from "./blocked-host";
+import { blockedTaskHost } from "../shared/blocked-host";
 import { CliCallRegistry } from "./cli-calls";
 import { AgentCursor } from "./agent-cursor";
 import { TaskBrowser, type SourceTab } from "./task-browser";
@@ -133,7 +133,7 @@ export class AgentProcess {
   private nextRequestId = 1;
   /** External CLI tasks (ADR 0028): task name -> CLI task state. Ids are negative so they never
    * collide with prompt ids in the worker's replays map. */
-  private readonly cliTasks = new Map<string, { id: number; browser: TaskBrowser; taskDir: string }>();
+  private readonly cliTasks = new Map<string, { id: number; taskDir: string }>();
   /** Names whose openCliTask is between its check and its cliTasks.set(); reserves the name. */
   private readonly openingCliTasks = new Set<string>();
   private nextCliTaskId = -1;
@@ -147,16 +147,7 @@ export class AgentProcess {
   private readonly orphanReceiptDirs = new Set<string>();
   /** Pending translate batches by requestId, settled by the worker's translate.batch.result or a
    * process exit. Keyed by the request's own string id, unlike the numeric ids above. */
-  private readonly pendingTranslates = new Map<string, { settle: (result: TranslateBatchResult) => void }>();
-  /** verify:translate seam (PI_BROWSER_VERIFY_TRANSLATE_STUB=1): batches are answered locally — the
-   * stub marker plus the reversed text — instead of the agent process, so the harness needs no model
-   * or key. The first batch can be scripted to fail (PI_BROWSER_VERIFY_TRANSLATE_FAIL_ONCE=1) and
-   * each batch delayed (PI_BROWSER_VERIFY_TRANSLATE_DELAY ms) so the cancel path is reachable. */
-  private readonly translateStub = process.env.PI_BROWSER_VERIFY_TRANSLATE_STUB === "1";
-  private readonly translateStubFailOnce = process.env.PI_BROWSER_VERIFY_TRANSLATE_FAIL_ONCE === "1";
-  private readonly translateStubDelayMs = Number(process.env.PI_BROWSER_VERIFY_TRANSLATE_DELAY) || 0;
-  private translateStubFailed = false;
-  private readonly translateStubs = new Map<string, () => void>();
+  private readonly pendingTranslates = new Map<string, { settle: (result: TranslateBatchResult) => void; progress?: (translations: string[]) => void }>();
 
   constructor(private readonly options: AgentProcessOptions) {
     options.tabs.onChange(() => this.pushTabs());
@@ -619,7 +610,7 @@ export class AgentProcess {
         if (taskFrameSent) this.orphanReceiptDirs.add(taskDir);
         throw error;
       }
-      this.cliTasks.set(task, { id, browser, taskDir });
+      this.cliTasks.set(task, { id, taskDir });
     } finally {
       this.openingCliTasks.delete(task);
     }
@@ -658,15 +649,9 @@ export class AgentProcess {
     return this.cliRequest(task, (id, callId) => ({ type: "cli.task.query", id, callId, requestId, ...(waitMs !== undefined ? { waitMs } : {}) }));
   }
 
-  /** Finishes an open CLI task: releases the REPL thread, keeps tabs and receipts. */
-  async finishCliTask(task: string): Promise<unknown> {
-    const result = await this.cliRequest(task, (id, callId) => ({ type: "cli.task.finish", id, callId }));
-    const entry = this.cliTasks.get(task);
-    if (entry) {
-      this.releaseTaskBrowser(entry.id);
-      this.cliTasks.delete(task);
-    }
-    return result;
+  /** The worker sends task.browser.finish before replying, just as it does on idle expiry. */
+  finishCliTask(task: string): Promise<unknown> {
+    return this.cliRequest(task, (id, callId) => ({ type: "cli.task.finish", id, callId }));
   }
 
   /** The CLI task map for the bridge: names and liveness. */
@@ -698,55 +683,38 @@ export class AgentProcess {
   /** Translates one page-translation batch (no session, nothing persisted) on the settings' default
    * model unless the request names another. Never throws: a failed batch resolves as
    * `{ ok: false, error }`, and a cancelled one's error contains "cancelled". */
-  async translateBatch(request: TranslateBatchRequest): Promise<TranslateBatchOutcome> {
-    if (this.translateStub) return this.stubTranslateBatch(request);
-    await this.start();
+  async translateBatch(request: TranslateBatchRequest, options?: { signal?: AbortSignal; progress?: (translations: string[]) => void }): Promise<TranslateBatchOutcome> {
+    const signal = options?.signal;
+    if (signal?.aborted) return { ok: false, error: "cancelled" };
+    try { await this.start(); } catch { return { ok: false, error: "agent process unavailable" }; }
+    if (signal?.aborted) return { ok: false, error: "cancelled" };
     const port = this.port;
     if (!port) return { ok: false, error: "agent process unavailable" };
     const requestId = request.requestId;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      const stop = (error: string) => {
+        this.translateCancel(requestId);
+        settle({ type: "translate.batch.result", requestId, ok: false, error });
+      };
+      const abort = () => stop("cancelled");
+      const settle = (message: TranslateBatchResult) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         this.pendingTranslates.delete(requestId);
-        resolve({ ok: false, error: `翻译请求超时（${TRANSLATE_TIMEOUT_MS / 1000} 秒）` });
-      }, TRANSLATE_TIMEOUT_MS);
+        if (message.ok && message.translations) resolve({ ok: true, translations: message.translations });
+        else resolve({ ok: false, error: message.error ?? "翻译失败" });
+      };
+      const timer = setTimeout(() => stop(`翻译请求超时（${TRANSLATE_TIMEOUT_MS / 1000} 秒）`), TRANSLATE_TIMEOUT_MS);
       timer.unref();
-      this.pendingTranslates.set(requestId, {
-        settle: (message) => {
-          clearTimeout(timer);
-          if (message.ok && message.translations) resolve({ ok: true, translations: message.translations });
-          else resolve({ ok: false, error: message.error ?? "翻译失败" });
-        },
-      });
-      port.postMessage(request);
+      this.pendingTranslates.set(requestId, { settle, progress: options?.progress });
+      signal?.addEventListener("abort", abort, { once: true });
+      try { port.postMessage(request); } catch { settle({ type: "translate.batch.result", requestId, ok: false, error: "agent process unavailable" }); }
     });
   }
 
   /** Aborts the translate batch with this request id; a batch that already answered is a no-op. */
-  translateCancel(requestId: string): void {
-    if (this.translateStub) {
-      this.translateStubs.get(requestId)?.();
-      return;
-    }
-    this.port?.postMessage({ type: "translate.cancel", requestId });
-  }
-
-  /** The verify stub behind translateBatch: one delayed answer per batch, cancellable mid-flight. */
-  private stubTranslateBatch(request: TranslateBatchRequest): Promise<TranslateBatchOutcome> {
-    return new Promise((resolve) => {
-      const answer = (outcome: TranslateBatchOutcome) => {
-        this.translateStubs.delete(request.requestId);
-        resolve(outcome);
-      };
-      this.translateStubs.set(request.requestId, () => answer({ ok: false, error: "cancelled" }));
-      setTimeout(() => {
-        if (this.translateStubFailOnce && !this.translateStubFailed) {
-          this.translateStubFailed = true;
-          answer({ ok: false, error: "stub: 模型调用失败" });
-          return;
-        }
-        answer({ ok: true, translations: request.items.map((item) => `[stub] ${item.split("").reverse().join("")}`) });
-      }, this.translateStubDelayMs);
-    });
+  private translateCancel(requestId: string): void {
+    try { this.port?.postMessage({ type: "translate.cancel", requestId }); } catch { /* The worker has already stopped. */ }
   }
 
   private handleMessage(message: unknown): void {
@@ -761,7 +729,11 @@ export class AgentProcess {
       return;
     }
     const msg = message as AgentToHost;
-    if (msg.type === "tabs.request") this.pushTabs();
+    if (msg.type === "translate.batch.progress") {
+      if (typeof msg.requestId === "string" && Array.isArray(msg.translations) && msg.translations.every((line) => typeof line === "string")) {
+        this.pendingTranslates.get(msg.requestId)?.progress?.(msg.translations);
+      }
+    } else if (msg.type === "tabs.request") this.pushTabs();
     else if (msg.type === "task.browser.command") {
       const port = this.port;
       const send = (message: object) => { if (this.port === port) port?.postMessage({ type: "task.browser.response", id: msg.id, connection: msg.connection, message }); };
@@ -822,9 +794,9 @@ export class AgentProcess {
       // A steer the worker accepted is no longer waiting in this window's queue, even when the
       // shell's request already timed out and a late answer may still arrive.
       if (event.kind === "steered") this.forgetQueued(event.queueId);
-      // Streamed text and thinking are transient: the final `message`/`thinking` events are what
-      // the history replays.
-      if (taskId && event.kind !== "text_delta" && event.kind !== "thinking_delta") this.recordTaskEvent(taskId, event);
+      // History replays the final message and any visible reasoning, not stream updates.
+      if (taskId && event.kind !== "text_delta" && event.kind !== "thinking_delta" && event.kind !== "thinking_end" &&
+          (event.kind !== "thinking" || event.text.trim())) this.recordTaskEvent(taskId, event);
       if (event.kind === "session" && taskId) {
         try {
           this.options.tasks.attachSession(taskId, event.sessionFile, event.sessionStartId);
@@ -859,6 +831,14 @@ export class AgentProcess {
   private releaseTaskBrowser(id: number): void {
     this.taskBrowsers.get(id)?.finish();
     this.taskBrowsers.delete(id);
+    if (id >= 0) return;
+    // An old task's finish must never remove a new task opened under the same name.
+    for (const [task, entry] of this.cliTasks) {
+      if (entry.id === id) {
+        this.cliTasks.delete(task);
+        break;
+      }
+    }
   }
 
   private progress(id: number) {

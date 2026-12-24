@@ -1,5 +1,5 @@
 // Control-plane tests for the external Agent CLI socket (ADR 0028): token gating, frame
-// validation and delegate routing, over a local socket or named pipe.
+// validation and delegate routing, over a real unix socket in a temp directory.
 // Run: pnpm test
 
 import assert from "node:assert/strict";
@@ -15,6 +15,9 @@ register("./ts-resolve.mjs", import.meta.url);
 const { CliService } = await import("../apps/desktop/src/main/cli-service.ts");
 const { readEndpoint } = await import("../packages/agent-core/src/cli-protocol.ts");
 
+const WINDOWS = process.platform === "win32";
+const TRANSPORT = WINDOWS ? "named_pipe" : "unix_socket";
+
 function tempUserData() {
   return mkdtempSync(join(tmpdir(), "pib-cli-test-"));
 }
@@ -29,8 +32,9 @@ function client(address) {
     socket.on("error", reject);
   });
   let buffer = "";
+  socket.setEncoding("utf8");
   socket.on("data", (chunk) => {
-    buffer += chunk.toString("utf8");
+    buffer += chunk;
     let index;
     while ((index = buffer.indexOf("\n")) >= 0) {
       const line = buffer.slice(0, index);
@@ -84,12 +88,12 @@ async function startedService(t) {
 test("start writes endpoint.json (0600) with the socket address and a token", async (t) => {
   const { service, userData } = await startedService(t);
   const endpoint = readEndpoint(userData);
-  assert.equal(endpoint.transport, process.platform === "win32" ? "named_pipe" : "unix_socket");
-  if (process.platform === "win32") assert.ok(endpoint.address.startsWith("\\\\.\\pipe\\pibrowser-"));
+  assert.equal(endpoint.transport, TRANSPORT);
+  if (WINDOWS) assert.match(endpoint.address, /^\\\\\.\\pipe\\pibrowser-[0-9a-f]{32}$/, "named pipe address");
   else assert.ok(endpoint.address.startsWith("/"), "unix socket path");
   assert.equal(endpoint.browserPid, process.pid);
   assert.ok(endpoint.token.length > 20, "random token");
-  if (process.platform !== "win32") assert.equal(statSync(service.endpointFile).mode & 0o777, 0o600, "endpoint file is owner-only");
+  if (!WINDOWS) assert.equal(statSync(service.endpointFile).mode & 0o777, 0o600, "endpoint file is owner-only");
 });
 
 test("requests before hello are refused, a wrong token is refused, the right token passes", async (t) => {
@@ -267,6 +271,14 @@ test("malformed JSON frames are answered without killing the connection", async 
   await c.connected;
   c.socket.write("not json\n");
   assert.equal((await c.next()).error, "CLI_INVALID_ARGUMENT");
+  // A JSON value that is not an object is not a frame either: it must not throw out of the
+  // socket handler.
+  for (const line of ["null", "42", "\"hello\"", "[]"]) {
+    c.socket.write(line + "\n");
+    const response = await c.next();
+    assert.equal(response.error, "CLI_INVALID_ARGUMENT", `frame ${line}`);
+    assert.equal(response.message, "Malformed JSON frame.");
+  }
   // The connection survives: a valid handshake still works afterwards.
   c.send({ type: "hello", token });
   assert.equal((await c.next()).ok, true);
@@ -286,7 +298,7 @@ test("stop closes the socket and removes the endpoint and runtime directory", as
   // even if destroy resolves asynchronously.
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(existsSync(service.endpointFile), false, "endpoint removed");
-  assert.equal(existsSync(address), false, "runtime dir removed");
+  if (!WINDOWS) assert.equal(existsSync(address), false, "runtime dir removed");
   rmSync(userData, { recursive: true, force: true });
 });
 
@@ -328,7 +340,7 @@ test("a start that fails leaves nothing half-started, so a retry can succeed", a
   await assert.rejects(() => service.start());
   rmSync(blocker, { force: true });
   await service.start();
-  assert.equal(readEndpoint(userData).transport, process.platform === "win32" ? "named_pipe" : "unix_socket");
+  assert.equal(readEndpoint(userData).transport, TRANSPORT);
 });
 
 test("stopping during start leaves the restarted service's endpoint intact", async (t) => {
@@ -350,4 +362,64 @@ test("stopping during start leaves the restarted service's endpoint intact", asy
   await c.connected;
   c.send({ type: "hello", token });
   assert.deepEqual(await c.next(), { type: "hello.result", ok: true });
+});
+
+test("Windows refuses to publish a CLI endpoint without the local-only helper", { skip: !WINDOWS }, async (t) => {
+  const userData = tempUserData();
+  const service = new CliService({ userData, browserPid: process.pid, cliDir: userData, delegate: { handle: async () => ({}) } });
+  t.after(() => {
+    service.stop();
+    rmSync(userData, { recursive: true, force: true });
+  });
+  await assert.rejects(service.start(), { code: "ENOENT" });
+  assert.equal(existsSync(service.endpointFile), false);
+});
+
+test("Windows withdraws the endpoint after helper exit and can restart", { skip: !WINDOWS, timeout: 10000 }, async (t) => {
+  const userData = tempUserData();
+  const { promise: failed, resolve: onFailure } = Promise.withResolvers();
+  const service = new CliService({ userData, browserPid: process.pid, onFailure, delegate: { handle: async () => ({}) } });
+  t.after(() => {
+    service.stop();
+    rmSync(userData, { recursive: true, force: true });
+  });
+  await service.start();
+  const first = readEndpoint(userData);
+  // EOF simulates losing the parent stream without stopping the service itself.
+  service.server.child.stdin.end();
+  assert.match((await failed).message, /helper exited/);
+  assert.equal(existsSync(service.endpointFile), false);
+  await service.start();
+  const next = readEndpoint(userData);
+  assert.notEqual(next.address, first.address);
+  assert.notEqual(next.token, first.token);
+  const c = client(next.address);
+  await c.connected;
+  c.send({ type: "hello", token: next.token });
+  assert.equal((await c.next()).ok, true);
+  c.end();
+});
+
+test("concurrent clients keep separate authentication and multi-chunk responses", { timeout: 10000 }, async (t) => {
+  const userData = tempUserData();
+  const text = "文".repeat(80000);
+  const service = new CliService({ userData, browserPid: process.pid, delegate: { handle: async () => text } });
+  t.after(() => {
+    service.stop();
+    rmSync(userData, { recursive: true, force: true });
+  });
+  await service.start();
+  const { address, token } = readEndpoint(userData);
+  const a = client(address);
+  const b = client(address);
+  await Promise.all([a.connected, b.connected]);
+  a.send({ type: "hello", token });
+  assert.equal((await a.next()).ok, true);
+  a.send({ type: "request", command: "diagnose", id: 1 });
+  b.send({ type: "request", command: "diagnose", id: 2 });
+  const [allowed, denied] = await Promise.all([a.next(), b.next()]);
+  assert.equal(denied.error, "CLI_UNAUTHORIZED");
+  assert.equal(allowed.result, text);
+  a.end();
+  b.end();
 });

@@ -1,9 +1,11 @@
 import { t } from "./ui-text";
+import { IS_MAC, MOD_KEY } from "./platform";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isUrlInput } from "../../shared/address";
 import { internalPageForUrl, type NavigateDisposition, type OmniboxPopupState, type OmniboxSuggestion, type TabSummary } from "../../shared/ipc";
 import { permissionPromptStore, permissionPromptVisible, usePermissionPrompt } from "./permission-prompt-store";
 import { PermissionIcon, chipText, confirmationText, primaryKind } from "./permission-text";
+import { TranslationIcon } from "./TranslateBubble";
 
 // Address bar (matrix D2–D9): URL/search input with a suggestions dropdown (history + engine
 // suggestions), inline completion of the top suggestion, site-info popup, zoom indicator, and
@@ -30,6 +32,7 @@ type AddressBarProps = {
   tabs: TabSummary[];
   showFullUrls: boolean;
   bookmarked: boolean;
+  translationAllowed: boolean;
   onToggleBookmark(): void;
   /** The omnibox submitted a default (unmodified) navigation for the current tab (plain Enter, a
    * picked suggestion, or paste-and-go), before the navigation request goes out. Navigations with
@@ -37,12 +40,27 @@ type AddressBarProps = {
   onNavigateCurrentTab?(): void;
 };
 
-export function AddressBar({ active, tabs, showFullUrls, bookmarked, onToggleBookmark, onNavigateCurrentTab }: AddressBarProps) {
+export function AddressBar({ active, tabs, showFullUrls, bookmarked, translationAllowed, onToggleBookmark, onNavigateCurrentTab }: AddressBarProps) {
   const url = active?.url ?? "";
   const context = `${active?.id ?? ""}:${url}`;
   const host = active?.navigationError ? "" : webHostOf(url);
   const secure = /^https:/i.test(url);
   const [edit, setEdit] = useState<{ context: string; text: string } | null>(null);
+  const [translationPanel, setTranslationPanel] = useState<string | null>(null);
+  const translationTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => window.piBrowser.translation.onPanel((tabId, focusTrigger) => {
+    setTranslationPanel(tabId);
+    if (focusTrigger) translationTrigger.current?.focus({ preventScroll: true });
+  }), []);
+  useEffect(() => {
+    if (translationPanel === null) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && translationTrigger.current?.contains(event.target)) return;
+      void window.piBrowser.translation.closePanel().catch(() => undefined);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    return () => document.removeEventListener("pointerdown", dismiss, true);
+  }, [translationPanel]);
   const draft = edit?.context === context ? edit.text : null;
   // The rows carry a version that changes whenever they are replaced. The suggestions view reports pointer
   // intent with the version it rendered, so a report about replaced rows is dropped instead of landing
@@ -91,6 +109,23 @@ export function AddressBar({ active, tabs, showFullUrls, bookmarked, onToggleBoo
     setSelected(null);
     setDismissed(false);
   }, [context]);
+  const pendingBlur = useRef<ReturnType<typeof window.piBrowser.shell.resolveOmniboxBlur> | null>(null);
+  const dismissEdit = useCallback(() => {
+    input.current?.blur();
+    pendingBlur.current = null;
+    setDraft(null);
+  }, [setDraft]);
+  const resolveBlur = useCallback(() => {
+    // The input and the window can both report the same native focus transfer.
+    if (pendingBlur.current) return;
+    const request = window.piBrowser.shell.resolveOmniboxBlur().catch(() => "other" as const);
+    pendingBlur.current = request;
+    void request.then((where) => {
+      if (pendingBlur.current !== request) return;
+      pendingBlur.current = null;
+      if (where === "other") dismissEdit();
+    });
+  }, [dismissEdit]);
   /** Set on focus; the layout effect selects all once the full-URL value has committed. Selecting
    * inside the focus handler is too early: React re-renders with the full URL afterwards and moves
    * the caret to the end, so typing would append instead of replace. */
@@ -269,8 +304,10 @@ export function AddressBar({ active, tabs, showFullUrls, bookmarked, onToggleBoo
       }
       return;
     }
-    // Shift-Cmd-V pastes the clipboard and opens it; the main process reads the clipboard.
-    if (event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey && event.key.toLowerCase() === "v") {
+    // Shift-Cmd-V / Ctrl+Shift-V pastes the clipboard and opens it; the main process reads the clipboard.
+    const primary = IS_MAC ? event.metaKey : event.ctrlKey;
+    const secondary = IS_MAC ? event.ctrlKey : event.metaKey;
+    if (primary && event.shiftKey && !event.altKey && !secondary && event.key.toLowerCase() === "v") {
       event.preventDefault();
       onNavigateCurrentTab?.();
       setDraft(null);
@@ -429,31 +466,31 @@ export function AddressBar({ active, tabs, showFullUrls, bookmarked, onToggleBoo
     });
     return () => { hover(); remove(); chooseRow(); switchRow(); };
   }, []);
-  // As in Chrome, the dropdown closes when the window loses focus (a click on the page, another app)
-  // or when the main process reports that a page took focus; the address bar shows the page URL again.
   useEffect(() => {
-    if (!open) return;
-    const close = () => setDraft(null);
-    const left = () => {
-      void window.piBrowser.shell.resolveOmniboxBlur().then((where) => { if (where === "other") close(); }).catch(close);
+    const outside = (event: PointerEvent) => {
+      if (document.activeElement === input.current && event.target instanceof Node && !omnibox.current?.contains(event.target)) dismissEdit();
     };
+    const left = () => {
+      if (document.activeElement === input.current) resolveBlur();
+    };
+    document.addEventListener("pointerdown", outside, true);
     window.addEventListener("blur", left);
-    const off = window.piBrowser.shell.onOmniboxPopupDismiss(close);
-    return () => { window.removeEventListener("blur", left); off(); };
-  }, [open, setDraft]);
-  // The tab strip and the toolbar's empty space are window-drag regions that get no click events; while
-  // the suggestions show they take the click, so clicking there closes the dropdown as in Chrome.
-  useEffect(() => {
-    document.body.classList.toggle("omnibox-editing", open);
-    return () => document.body.classList.remove("omnibox-editing");
-  }, [open]);
+    const off = window.piBrowser.shell.onOmniboxPopupDismiss(() => {
+      if (document.activeElement === input.current || pendingBlur.current) dismissEdit();
+    });
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("blur", left);
+      off();
+    };
+  }, [dismissEdit, resolveBlur]);
 
   return (
     <div className="address">
-      <button className="nav arrow" aria-label={t("后退", "Back")} title={t("后退（⌘[）", "Back (⌘[)")} disabled={!active?.canGoBack} onClick={() => void window.piBrowser.tabs.back()}>
+      <button className="nav arrow" aria-label={t("后退", "Back")} title={t(`后退（${MOD_KEY}[）`, `Back (${MOD_KEY}[)`)} disabled={!active?.canGoBack} onClick={() => void window.piBrowser.tabs.back()}>
         <Chevron dir="back" />
       </button>
-      <button className="nav arrow" aria-label={t("前进", "Forward")} title={t("前进（⌘]）", "Forward (⌘])")} disabled={!active?.canGoForward} onClick={() => void window.piBrowser.tabs.forward()}>
+      <button className="nav arrow" aria-label={t("前进", "Forward")} title={t(`前进（${MOD_KEY}]）`, `Forward (${MOD_KEY}])`)} disabled={!active?.canGoForward} onClick={() => void window.piBrowser.tabs.forward()}>
         <Chevron dir="forward" />
       </button>
       <button
@@ -479,114 +516,131 @@ export function AddressBar({ active, tabs, showFullUrls, bookmarked, onToggleBoo
         <Icon name="reload" />
       </button>
       <div className="omnibox" ref={omnibox}>
-        {host && !permissionVisible ? (
-          <button
-            className={`nav site-trigger ${siteOpen ? "on" : ""}`}
-            title={secure ? t("连接安全", "Connection is secure") : t("连接不安全", "Connection is not secure")}
-            ref={siteTrigger}
-            onClick={() => {
-              const bounds = input.current?.getBoundingClientRect();
-              if (!active || !bounds) return;
-              setZoomContext(null);
-              void window.piBrowser.shell.toggleSiteInfo(active.id, url, bounds.left, bounds.bottom + 4).catch(() => undefined);
+        <div className="omnibox-field">
+          {host && !permissionVisible ? (
+            <button
+              className={`nav site-trigger ${siteOpen ? "on" : ""}`}
+              title={secure ? t("连接安全", "Connection is secure") : t("连接不安全", "Connection is not secure")}
+              ref={siteTrigger}
+              onClick={() => {
+                const bounds = input.current?.getBoundingClientRect();
+                if (!active || !bounds) return;
+                setZoomContext(null);
+                void window.piBrowser.shell.toggleSiteInfo(active.id, url, bounds.left, bounds.bottom + 4).catch(() => undefined);
+              }}
+              aria-label={t("网站信息", "Site information")}
+              aria-haspopup="dialog"
+              aria-expanded={siteOpen}
+            >
+              {secure ? <TuneIcon /> : <Icon name="warning" />}
+            </button>
+          ) : null}
+          {permissionVisible && permission.request ? (
+            <button
+              type="button"
+              className={`permission-chip ${permission.confirmation ? `confirmation ${permission.confirmation === "deny" ? "blocked" : ""}` : permission.collapsed ? "collapsed" : ""}`}
+              title={permission.confirmation ? t("打开站点信息", "Open site info") : chipText(permission.request.kinds, permission.request.permission)}
+              aria-haspopup="dialog"
+              aria-expanded={permission.bubbleOpen}
+              onMouseEnter={() => permissionPromptStore.hover()}
+              onClick={(event) => {
+                // A confirmed decision opens the site info, Chrome's path to a site's permissions; a waiting request toggles its bubble.
+                if (!permission.confirmation) {
+                  permissionPromptStore.toggleBubble();
+                  return;
+                }
+                const bounds = event.currentTarget.getBoundingClientRect();
+                if (active) void window.piBrowser.shell.toggleSiteInfo(active.id, url, bounds.left, bounds.bottom + 4).catch(() => undefined);
+              }}
+            >
+              <PermissionIcon kind={primaryKind(permission.request.kinds)} />
+              <span className="permission-chip-text">{permission.confirmation ? confirmationText(permission.confirmation) : chipText(permission.request.kinds, permission.request.permission)}</span>
+            </button>
+          ) : null}
+          <input
+            ref={input}
+            className="input"
+            value={value}
+            role="combobox"
+            aria-label={t("搜索或输入网址", "Search or enter address")}
+            aria-autocomplete="both"
+            aria-expanded={open}
+            autoComplete="off"
+            onChange={(event) => {
+              const native = event.nativeEvent as InputEvent;
+              setInlineAllowed(!composition.current && native.inputType === "insertText" && event.target.selectionStart === event.target.value.length);
+              setDraft(event.target.value);
             }}
-            aria-label={t("网站信息", "Site information")}
-            aria-haspopup="dialog"
-            aria-expanded={siteOpen}
-          >
-            {secure ? <TuneIcon /> : <Icon name="warning" />}
-          </button>
-        ) : null}
-        {permissionVisible && permission.request ? (
-          <button
-            type="button"
-            className={`permission-chip ${permission.confirmation ? `confirmation ${permission.confirmation === "deny" ? "blocked" : ""}` : permission.collapsed ? "collapsed" : ""}`}
-            title={permission.confirmation ? t("打开站点信息", "Open site info") : chipText(permission.request.kinds, permission.request.permission)}
-            aria-haspopup="dialog"
-            aria-expanded={permission.bubbleOpen}
-            onMouseEnter={() => permissionPromptStore.hover()}
-            onClick={(event) => {
-              // A confirmed decision opens the site info, Chrome's path to a site's permissions; a waiting request toggles its bubble.
-              if (!permission.confirmation) {
-                permissionPromptStore.toggleBubble();
+            onCompositionStart={(event) => {
+              composition.current = true;
+              setComposing(true);
+              setInlineAllowed(false);
+              setDraft(event.currentTarget.value);
+            }}
+            onCompositionEnd={(event) => {
+              composition.current = false;
+              setComposing(false);
+              setInlineAllowed(false);
+              setDraft(event.currentTarget.value);
+            }}
+            onKeyDown={onKeyDown}
+            onFocus={() => {
+              pendingBlur.current = null;
+              // The address bar taking the keyboard closes the bubble so the prompt makes room for typing. (Chrome
+              // goes further and drops the request once the user types; the shell keeps it behind the chip.)
+              permissionPromptStore.dismissBubble();
+              void window.piBrowser.translation.closePanel().catch(() => undefined);
+              // Focus returning from the suggestions view keeps the draft; a fresh focus shows the full URL.
+              const resuming = edit?.context === context;
+              selectPending.current = !resuming;
+              setInlineAllowed(false);
+              setZoomContext(null);
+              if (!resuming) setDraft(active?.url === "about:blank" ? "" : active?.url ?? "");
+            }}
+            onBlur={(event) => {
+              composition.current = false;
+              setComposing(false);
+              // A press in the suggestions view moves native keyboard focus to it without a related
+              // target; the main process tells that apart from a page click and returns focus to the shell.
+              if (event.relatedTarget === null && edit?.context === context) {
+                resolveBlur();
                 return;
               }
-              const bounds = event.currentTarget.getBoundingClientRect();
-              if (active) void window.piBrowser.shell.toggleSiteInfo(active.id, url, bounds.left, bounds.bottom + 4).catch(() => undefined);
+              setDraft(null);
             }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              void window.piBrowser.shell.popupOmniboxMenu();
+            }}
+            placeholder={t("搜索或输入网址", "Search or enter address")}
+            spellCheck={false}
+          />
+        </div>
+        <div className="omnibox-actions">
+          <button
+            className={`nav star ${bookmarked ? "on" : ""}`}
+            title={bookmarked ? t(`取消收藏（${MOD_KEY}D）`, `Remove bookmark (${MOD_KEY}D)`) : t(`收藏此页（${MOD_KEY}D）`, `Bookmark this page (${MOD_KEY}D)`)}
+            aria-label={t("收藏此页", "Bookmark this page")}
+            aria-pressed={bookmarked}
+            disabled={url.startsWith("about:") || !url || Boolean(internalPageForUrl(url))}
+            onClick={onToggleBookmark}
           >
-            <PermissionIcon kind={primaryKind(permission.request.kinds)} />
-            <span className="permission-chip-text">{permission.confirmation ? confirmationText(permission.confirmation) : chipText(permission.request.kinds, permission.request.permission)}</span>
+            <Icon name="star" filled={bookmarked} />
           </button>
-        ) : null}
-        <input
-          ref={input}
-          className="input"
-          value={value}
-          role="combobox"
-          aria-label={t("搜索或输入网址", "Search or enter address")}
-          aria-autocomplete="both"
-          aria-expanded={open}
-          autoComplete="off"
-          onChange={(event) => {
-            const native = event.nativeEvent as InputEvent;
-            setInlineAllowed(!composition.current && native.inputType === "insertText" && event.target.selectionStart === event.target.value.length);
-            setDraft(event.target.value);
-          }}
-          onCompositionStart={(event) => {
-            composition.current = true;
-            setComposing(true);
-            setInlineAllowed(false);
-            setDraft(event.currentTarget.value);
-          }}
-          onCompositionEnd={(event) => {
-            composition.current = false;
-            setComposing(false);
-            setInlineAllowed(false);
-            setDraft(event.currentTarget.value);
-          }}
-          onKeyDown={onKeyDown}
-          onFocus={() => {
-            // The address bar taking the keyboard closes the bubble so the prompt makes room for typing. (Chrome
-            // goes further and drops the request once the user types; the shell keeps it behind the chip.)
-            permissionPromptStore.dismissBubble();
-            // Focus returning from the suggestions view keeps the draft; a fresh focus shows the full URL.
-            const resuming = edit?.context === context;
-            selectPending.current = !resuming;
-            setInlineAllowed(false);
-            setZoomContext(null);
-            if (!resuming) setDraft(active?.url === "about:blank" ? "" : active?.url ?? "");
-          }}
-          onBlur={(event) => {
-            composition.current = false;
-            setComposing(false);
-            // A press in the suggestions view moves native keyboard focus to it without a related
-            // target; the main process tells that apart from a page click and returns focus to the shell.
-            if (event.relatedTarget === null && edit?.context === context) {
-              void window.piBrowser.shell.resolveOmniboxBlur().then((where) => {
-                if (where === "other") setDraft(null);
-              }).catch(() => setDraft(null));
-              return;
-            }
-            setDraft(null);
-          }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            void window.piBrowser.shell.popupOmniboxMenu();
-          }}
-          placeholder={t("搜索或输入网址", "Search or enter address")}
-          spellCheck={false}
-        />
-        <button
-          className={`nav star ${bookmarked ? "on" : ""}`}
-          title={bookmarked ? t("取消收藏（⌘D）", "Remove bookmark (⌘D)") : t("收藏此页（⌘D）", "Bookmark this page (⌘D)")}
-          aria-label={t("收藏此页", "Bookmark this page")}
-          aria-pressed={bookmarked}
-          disabled={url.startsWith("about:") || !url || Boolean(internalPageForUrl(url))}
-          onClick={onToggleBookmark}
-        >
-          <Icon name="star" filled={bookmarked} />
-        </button>
+          {active && translationAllowed ? <button
+            ref={translationTrigger}
+            type="button"
+            className={`nav translation-trigger ${translationPanel === active.id ? "on" : ""}`}
+            aria-label={t("翻译此页", "Translate this page")}
+            title={translationPanel === active.id ? undefined : t("翻译此页", "Translate this page")}
+            aria-haspopup="dialog"
+            aria-expanded={translationPanel === active.id}
+            onClick={(event) => {
+              const anchor = event.currentTarget.getBoundingClientRect();
+              void window.piBrowser.translation.togglePanel(active.id, anchor.right, anchor.bottom + 4).catch(() => undefined);
+            }}
+          ><TranslationIcon /></button> : null}
+        </div>
       </div>
       {zoom !== 100 || zoomOpen || zoomFocused ? (
         <button ref={zoomTrigger} onFocus={() => setZoomFocused(true)} onBlur={() => setZoomFocused(false)} className={`nav zoom-chip ${zoomOpen ? "on" : ""}`} onClick={() => setZoomContext(zoomOpen ? null : context)} title={t("缩放", "Zoom")}

@@ -1,20 +1,35 @@
-# PI 浏览器（pibrowser）
+<p align="center">
+  <img src="apps/desktop/src/renderer/src/assets/product-logo.png" width="96" height="96" alt="PI 浏览器 Logo">
+</p>
 
-[English](README.md) · 简体中文
+<h1 align="center">PI 浏览器</h1>
 
-[![GitHub release](https://img.shields.io/github/v/release/skyler-developer/pibrowser.svg)](https://github.com/skyler-developer/pibrowser/releases/latest) [![Downloads](https://img.shields.io/github/downloads/skyler-developer/pibrowser/total.svg)](https://github.com/skyler-developer/pibrowser/releases)
+<p align="center"><strong>基于 Pi Agent SDK 构建的开源 AI 原生浏览器</strong></p>
 
-## 产品介绍
+<p align="center">
+  描述你想完成的任务，Agent 就能沿用你的登录状态跨网页操作、读写本地文件，并把结果保存在你的设备上。
+</p>
 
-**PI 浏览器**是一款基于 PI Agent 构建的开源 AI 原生浏览器，支持 PI 生态。你只需描述目标，PI 浏览器就能在你的浏览器环境中完成任务，沿用已有的登录状态，无需重新登录。
+<p align="center">
+  <a href="https://github.com/skyler-developer/pibrowser/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/release-v0.6.0-blue" alt="GitHub 发布版本 v0.6.0"></a>
+  <a href="https://github.com/skyler-developer/pibrowser/releases"><img src="https://img.shields.io/github/downloads/skyler-developer/pibrowser/total.svg" alt="下载量"></a>
+</p>
 
-在多项任务评测中，PI 浏览器的表现优于 Tabbit、ego-lite、Dia 等多款 AI 浏览器。
+<p align="center">
+  <a href="#快速开始">下载</a> ·
+  <a href="docs/README.md">文档</a> ·
+  <a href="README.md">English</a>
+</p>
+
+<p align="center">
+  <img src=".github/readme-demos/product-screenshot.png" width="800" alt="PI 浏览器全屏新标签页中的「简要介绍PI Browser」对话">
+</p>
 
 ## 产品亮点
 
 1. 🌐 **浏览器即执行环境**。Agent 能快速读取页面内容，在同一浏览器环境中跨页面操作，从理解目标到交付结果，完成整个任务。
 2. 🧩 **支持完整的 PI 生态**。你可以沿用 PI 的扩展方式，按需为 Agent 添加工具和能力。
-3. ⚡ **Coding-first 执行范式**。Agent 通过编写和运行代码操作网页，执行方式针对浏览器场景做了专门优化。在多项任务评测中，PI 浏览器的表现优于 Tabbit、ego-lite、Dia 等多款 AI 浏览器。
+3. ⚡ **Coding-first 执行范式**。Agent 通过编写和运行代码操作网页，执行方式针对浏览器场景做了专门优化。在多项任务评测中，PI 浏览器的表现优于其他 browser-use 产品。
 4. 🔑 **数据存本地，模型自己选**。浏览器数据保存在本地。你使用自己的 API Key 直接连接所选的模型服务。
 5. 🔌 **让你常用的 Agent 操作 PI 浏览器**。PI 浏览器提供接入 Skill 和命令行工具 `pibrowser-cli`。Codex、Claude Code 等 Agent 可以通过它们读取网页、操作标签页，把浏览器任务接入现有工作流。[接入说明](docs/reference/external-agent-cli.md)
 

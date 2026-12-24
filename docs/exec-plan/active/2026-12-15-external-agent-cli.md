@@ -11,7 +11,7 @@
 ## 2. 范围（Scope）
 
 - 做：主进程 unix socket 鉴权控制面（用户数据目录 `LocalAgent/endpoint.json`，随机 socket 路径 + 每次启动轮换的 token；§4 已定稿为非回环 HTTP）；`packages/cli` 可执行物（六命令，另增 `skill install/uninstall`）；外部任务接入既有 per-task REPL 与认领池；`~/.agents/skills/pibrowser` Skill 包与显式安装（复制安装，不建软链）；1–2 站点 playbook 验证收益。
-- 不做（一期）：MCP Server、WebMCP、create-magic-app 式自举 Skill、大规模站点 playbook 包、Windows 平台适配（macOS 先行，命令行接口设计留出兼容）。
+- 不做（一期）：MCP Server、WebMCP、create-magic-app 式自举 Skill、大规模站点 playbook 包、~~Windows 平台适配~~（2026-12-24 已补控面 named pipe 与 `.cmd` 启动器，见 §13）。
 
 ## 3. 背景（Context）
 
@@ -110,7 +110,14 @@
 
 `ARCHITECTURE.md`（Layout/边界表/Commands）、`docs/adr/0028`（更新记录两行）、PRD §10 第 52 项、`docs/reference/external-agent-cli.md`（验证入口）均已同步。
 
-## Windows 接入验证
+## 13. Windows 适配（2026-12-24）
 
-- 目标：补齐 Windows 的启动器、用户数据目录与命名管道，保留现有开关、鉴权与任务边界。
-- 验收：在临时配置目录验证启动器、连接、请求和关闭清理，并回归现有 CLI 测试。
+- 控制面：`cli-endpoint.ts` 新增 `createControlChannel()`，Windows 使用每次启动随机命名的 named pipe `\\.\pipe\pibrowser-<hex32>`（`transport: "named_pipe"`，不创建临时目录）；macOS/Linux 保持 `0700` 临时目录 unix socket。`cli-protocol.ts` 的 `CliEndpoint.transport` 扩展为 `"unix_socket" | "named_pipe"`，`readEndpoint` 校验取值。
+- 启动器：`cli-install.ts` 在 Windows 写入 `~/.local/bin/pibrowser-cli.cmd`（UTF-8 无 BOM、CRLF，脚本内保存/切换/恢复代码页 65001 以支持中文路径，`%*` 转发参数，保留退出码）；POSIX 启动器不变。设置页与文档同步显示 `.cmd` 路径；`defaultUserData()` 按平台解析（Windows `%APPDATA%\PI 浏览器`）。
+- 验证：`tools/cli-install|cli-protocol|cli-service|pibrowser-cli` 单测 52 项在 Windows 全绿（新增 named pipe 元数据/通道分配、`.cmd` 内容与 defaultUserData 覆盖，权限位断言仅保留在 POSIX）；`pnpm typecheck`、`pnpm build`、`pnpm --filter @pibrowser/desktop verify:external-cli` 在 Windows 实机通过（真实 named pipe + `.cmd` 启动器 + 命令全链路）。
+
+## 14. Windows 本机管道限制
+
+- 任务：沿用第 13 节的管道名、启动器、协议和空闲回收机制，为每个管道实例开启系统级远程拒绝。
+- 验收：对比普通管道与 CLI 管道的 SMB 回环连接，执行本机鉴权和请求，复测后续实例、并发隔离及启动失败时的清理。
+- 实现见 [ADR 0039](../../adr/0039-windows-local-cli-pipe.md)。Windows 实测中，普通对照管道两次均能通过 SMB 回环连接，CLI 管道两次均在连接阶段拒绝访问。本机启动器完成了鉴权和请求。辅助进程退出后端点被移除，重启服务可重新连接。

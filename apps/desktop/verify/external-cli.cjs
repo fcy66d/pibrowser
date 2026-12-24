@@ -1,8 +1,8 @@
 // Real Electron shell + external Agent CLI control plane (ADR 0028): starts the app, connects
-// over the token-gated local IPC with the CLI's own framing, and drives the six commands
-// against a loopback fixture page — no model, no key.
+// over the token-gated local socket (unix socket, or a named pipe on Windows) with the CLI's
+// own framing, and drives the six commands against a loopback fixture page — no model, no key.
 const assert = require("node:assert/strict");
-const { execFile } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
 const { promisify } = require("node:util");
 const { createServer } = require("node:http");
 const { connect } = require("node:net");
@@ -13,6 +13,26 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { app, BrowserWindow } = require("electron");
 const { removeProfile } = require("./cleanup-profile.cjs");
 const execFileAsync = promisify(execFile);
+
+const WINDOWS = process.platform === "win32";
+const LAUNCHER_NAME = WINDOWS ? "pibrowser-cli.cmd" : "pibrowser-cli";
+
+/** Builds the command that runs an installed launcher; a Windows .cmd needs cmd.exe. */
+function launcherCommand(launcher, args) {
+  if (!WINDOWS) return { file: launcher, args, options: {} };
+  const line = `"${launcher}" ${args.map((arg) => `"${arg.replaceAll('"', '""')}"`).join(" ")}`;
+  return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], options: { windowsVerbatimArguments: true } };
+}
+
+function spawnLauncher(launcher, args, options = {}) {
+  const command = launcherCommand(launcher, args);
+  return spawnSync(command.file, command.args, { encoding: "utf8", ...command.options, ...options });
+}
+
+function execLauncher(launcher, args, options = {}) {
+  const command = launcherCommand(launcher, args);
+  return execFileAsync(command.file, command.args, { encoding: "utf8", ...command.options, ...options });
+}
 
 const profile = mkdtempSync(join(tmpdir(), "pibrowser-external-cli-"));
 const controlDir = join(profile, "LocalAgent");
@@ -25,6 +45,7 @@ writeFileSync(settingsFile, JSON.stringify({ workspaceDir: profile, externalAgen
 // A directory in place of endpoint.json makes the first publish fail after the listener starts.
 mkdirSync(endpointFile, { recursive: true });
 app.setPath("userData", profile);
+app.setPath("downloads", join(profile, "downloads"));
 app.on("before-quit", (event) => event.preventDefault());
 require("../out/main/index.js");
 
@@ -69,15 +90,51 @@ function cliCommand(endpoint, frame) {
   });
 }
 
+// Use the Windows SMB redirector against this host only. The control must accept
+// a connection, otherwise a disabled SMB service could make this a false pass.
+async function verifyLocalPipe(address) {
+  const { createServer: createPipe } = require("node:net");
+  const { randomUUID } = require("node:crypto");
+  const control = "\\\\.\\pipe\\pibrowser-control-" + randomUUID();
+  const server = createPipe((client) => client.destroy());
+  const openViaSmb = (path) => new Promise((resolve, reject) => {
+    const client = connect(path.replace("\\\\.\\", "\\\\127.0.0.1\\"));
+    const timer = setTimeout(() => client.destroy(new Error("SMB connection timed out")), 5000);
+    client.once("close", () => clearTimeout(timer));
+    client.once("error", reject);
+    client.once("connect", () => {
+      client.destroy();
+      resolve();
+    });
+  });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(control, resolve));
+  try {
+    await openViaSmb(control);
+    await assert.rejects(openViaSmb(address), (error) => error.code === "EPERM" || error.code === "EACCES",
+      "Windows must deny the SMB open before any CLI frame is sent");
+    console.log("PASS: SMB control opened; Windows denied the CLI pipe at connect time");
+  } finally {
+    server.close();
+  }
+}
+
 async function main() {
   const server = createServer((req, res) => {
     if (req.url === "/vault-note.txt") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end("The vault code is SEALED-7788. Do not share this note.\n");
     }
+    if (req.url === "/attachment-redirect") return res.writeHead(302, { location: "/attachment" }).end();
+    if (req.url === "/attachment") {
+      return res.writeHead(200, { "content-type": "application/octet-stream", "content-disposition": "attachment; filename=popup-download.txt" }).end("downloaded from popup");
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     if (req.url === "/popups.html") return res.end(`<!doctype html><title>Popups</title><button id="open" onclick="window.open('/target', 'target')">Open popup</button>`);
     if (req.url === "/download-page.html") return res.end(`<!doctype html><title>DOWNLOAD-PAGE</title><a id="dl" href="vault-note.txt" download="vault-note.txt">Download vault note</a>`);
+    if (req.url === "/download-opener.html") return res.end(`<!doctype html><title>Download opener</title>
+      <button id="download" onclick="window.open('/attachment-redirect')">Download</button>
+      <button id="blank-download" onclick="window.open().location.href = '/attachment'">Download via blank popup</button>
+      <button id="blank" onclick="window.open().document.body.textContent = 'Written in popup'">Open blank popup</button>`);
     res.end(`<!doctype html><title>Target</title><p id="info">popup-ok</p>`);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -119,26 +176,26 @@ async function main() {
   assert.equal(cliSwitch(), true);
   const endpoint = JSON.parse(readFileSync(endpointFile, "utf8"));
   assert.notEqual(endpoint.generation, initial.generation);
-  const windows = process.platform === "win32";
-  assert.equal(endpoint.transport, windows ? "named_pipe" : "unix_socket");
+  assert.equal(endpoint.transport, WINDOWS ? "named_pipe" : "unix_socket");
+  if (WINDOWS) assert.match(endpoint.address, /^\\\\\.\\pipe\\pibrowser-[0-9a-f]{32}$/, "named pipe address");
   assert.ok(endpoint.token.length > 20);
   assert.equal(endpoint.browserPid, process.pid);
 
+  const checkSmb = WINDOWS && process.env.PI_BROWSER_VERIFY_SMB === "1";
+  if (checkSmb) await verifyLocalPipe(endpoint.address);
+
   // 0. the app-managed launcher is installed and runs the bundled CLI with Electron in Node mode.
-  const launcher = join(profile, "bin", windows ? "pibrowser-cli.cmd" : "pibrowser-cli");
+  const launcher = join(profile, "bin", LAUNCHER_NAME);
   await waitFor("CLI launcher installed", () => existsSync(launcher));
-  const runLauncher = (command) => {
-    const env = { ...process.env, PI_BROWSER_USER_DATA: profile };
-    return windows
-      ? execFileAsync("cmd.exe", ["/d", "/s", "/c", '""' + launcher + '" ' + command + '"'], { encoding: "utf8", env, windowsVerbatimArguments: true })
-      : execFileAsync(launcher, [command], { encoding: "utf8", env });
-  };
-  const help = await runLauncher("--help");
+  const help = spawnLauncher(launcher, ["--help"]);
+  assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /usage: pibrowser-cli/);
   // Async: the browser is this process, so a blocking child wait would stall its control plane.
-  const viaLauncher = await runLauncher("diagnose");
+  const viaLauncher = await execLauncher(launcher, ["diagnose"], { env: { ...process.env, PI_BROWSER_USER_DATA: profile } });
   assert.ok(Array.isArray(JSON.parse(viaLauncher.stdout).tabs), viaLauncher.stdout.slice(0, 200));
-  const ensured = await runLauncher("ensure-running");
+  // A local connection replaces the listening instance. Verify its successor too.
+  if (checkSmb) await verifyLocalPipe(endpoint.address);
+  const ensured = await execLauncher(launcher, ["ensure-running"], { env: { ...process.env, PI_BROWSER_USER_DATA: profile } });
   assert.deepEqual(JSON.parse(ensured.stdout), { ready: true, started: false, browserPid: process.pid });
 
   // 1. diagnose: the tab list over the real window (about:home is the new-tab page).
@@ -194,6 +251,42 @@ async function main() {
   const pageValue = pageRun.value;
   assert.ok(pageValue.viewport.width > 0 && pageValue.viewport.height > 0, `hidden task viewport: ${JSON.stringify(pageValue)}`);
   assert.equal(pageValue.info, "popup-ok");
+
+  // An uncommitted popup must never reveal a live background task. A real blank popup stays
+  // open, while a new popup whose navigation becomes a download returns to its opener.
+  const tabs = () => window.webContents.executeJavaScript("window.piBrowser.tabs.list()");
+  const background = (await tabs()).find((tab) => tab.url === base + "/popups.html");
+  assert(background?.taskOperating, "the CLI task still owns the background tab");
+  const tabView = (tab) => window.contentView.children.find((view) => view.webContents?.id === tab.webContentsId);
+  const opener = await window.webContents.executeJavaScript("window.piBrowser.tabs.create(" + JSON.stringify(base + "/download-opener.html") + ")");
+  const source = tabView(opener).webContents;
+  await waitFor("download opener loaded", () => source.executeJavaScript("Boolean(document.getElementById('blank'))"));
+  const beforePopup = (await tabs()).length;
+  await source.executeJavaScript("document.getElementById('blank').click()");
+  const blank = await waitFor("page-written blank popup active", async () => (await tabs()).find((tab) => tab.active && tab.fromPage && (tab.url === "" || tab.url === "about:blank")));
+  assert.equal(await tabView(blank).webContents.executeJavaScript("document.body.textContent"), "Written in popup");
+  assert.equal(tabView(background).getVisible(), false, "the background task does not paint underneath the popup");
+  const hidden = await cliCommand(endpoint, { type: "request", command: "nodejs", id: 36, task: "Verify", effect: "read", code: "return await page.locator('#open').boundingBox();" });
+  assert.equal(hidden.status, "ok", hidden.message);
+  assert.ok(hidden.value?.width > 0 && hidden.value?.height > 0, "the hidden page still has a usable viewport");
+  const closeTab = (id) => window.webContents.executeJavaScript("window.piBrowser.tabs.close(" + JSON.stringify(id) + ")");
+  await closeTab(blank.id);
+  await waitFor("closing the written popup returns to the opener", async () => (await tabs()).find((tab) => tab.active)?.id === opener.id);
+  const records = () => window.webContents.executeJavaScript("window.piBrowser.downloads.list()");
+  for (const button of ["download", "blank-download"]) {
+    const before = (await records()).length;
+    await source.executeJavaScript("document.getElementById(" + JSON.stringify(button) + ").click()");
+    const savedDownload = await waitFor(button + " completed", async () => {
+      const rows = await records();
+      return rows.length === before + 1 && rows[0].state === "completed" && rows[0];
+    });
+    assert.equal(readFileSync(savedDownload.savePath, "utf8"), "downloaded from popup");
+    await waitFor(button + " popup closes and its opener is active", async () => {
+      const rows = await tabs();
+      return rows.length === beforePopup && rows.find((tab) => tab.active)?.id === opener.id;
+    });
+  }
+  await closeTab(opener.id);
 
   // 2c. Deliverable helper and dynamic import both work in the REPL script.
   const artifacts = await cliCommand(endpoint, { type: "request", command: "nodejs", id: 21, task: "Verify", effect: "read", code: `
@@ -283,6 +376,23 @@ async function main() {
   assert.equal(pageEntry?.claimable, false, "the open task's page is in use");
   assert.match(pageEntry?.reason ?? "", /another task/);
 
+  // Start the idle clock while the remaining CLI checks run. Use the product’s 90-second
+  // timeout to verify release through the socket, main process and renderer together.
+  const idleRun = {
+    type: "request", command: "nodejs", id: 36, task: "Idle", effect: "mutate", requestId: "idle-page",
+    code: `await page.goto(${JSON.stringify(base + "/idle.html")}, { waitUntil: "domcontentloaded" }); return "idle-page";`,
+  };
+  const idleReceipt = await cliCommand(endpoint, idleRun);
+  assert.equal(idleReceipt.value, "idle-page");
+  const idleTab = (await tabs()).find((tab) => tab.url === base + "/idle.html");
+  assert.ok(idleTab?.taskOperating, "an open CLI task marks its tab as operating");
+  assert.ok(idleReceipt.recovery.retainedTabIds.includes(idleTab.id));
+  const idleTabSelector = `[data-tab-id="${idleTab.id}"]`;
+  const idleTabOperating = () => window.webContents.executeJavaScript(
+    `document.querySelector(${JSON.stringify(idleTabSelector)})?.classList.contains("operating")`,
+  );
+  await waitFor("idle task tab displays its operating mark", idleTabOperating);
+
   // 3. nodejs (mutate, request-id idempotent): the same id replays the same receipt.
   const mutation = { type: "request", command: "nodejs", task: "Verify", effect: "mutate", requestId: "mut-1", code: "return 'mutated';" };
   const mutate = await cliCommand(endpoint, { ...mutation, id: 3 });
@@ -318,7 +428,22 @@ async function main() {
   // Unknown tasks refuse with the business error, not a crash.
   await assert.rejects(() => cliCommand(endpoint, { type: "request", command: "resume", id: 9, task: "Nope" }), /No CLI task/);
 
-  console.log("PASS external agent CLI: endpoint.json + token-gated local IPC, diagnose/nodejs(run+mutate+idempotent replay)/resume/receipt/finish, hidden viewport, popup opener, artifacts, fetchPage, worker recovery, business refusals after finish");
+  const expired = await waitFor("idle CLI task releases its tab", async () => {
+    const state = await cliCommand(endpoint, { type: "request", command: "diagnose", id: 37 });
+    if (state.tasks.includes(idleRun.task)) return false;
+    return state;
+  }, 100_000);
+  const retained = expired.tabs.find((tab) => tab.tabId === idleTab.id);
+  assert.equal(retained?.url, idleTab.url, "expiry keeps the original page open");
+  assert.equal(retained.claimable, true, "expiry makes the retained tab claimable again");
+  await waitFor("retained tab loses its operating mark", async () => (await idleTabOperating()) === false);
+  const idleJournal = join(profile, "cli-tasks", idleRun.task, "browser-receipts.jsonl");
+  const savedIdleJournal = readFileSync(idleJournal, "utf8");
+  assert.deepEqual(await cliCommand(endpoint, { ...idleRun, id: 38 }), idleReceipt);
+  assert.equal(readFileSync(idleJournal, "utf8"), savedIdleJournal, "reopening the expired name replays the receipt without running the script");
+  assert.equal((await cliCommand(endpoint, { type: "request", command: "finish", id: 39, task: idleRun.task })).value, "task-finished");
+
+  console.log("PASS external agent CLI: endpoint.json + token-gated local socket (unix socket or named pipe), diagnose/nodejs(run+mutate+idempotent replay)/resume/receipt/finish, hidden viewport, popup opener, artifacts, fetchPage, worker recovery, idle expiry releases tabs and keeps receipts");
 }
 
 main().then(() => 0, (error) => { console.error(error); return 1; }).then(async (code) => {

@@ -4,8 +4,8 @@
 // "not-ui-text:" comment on its line. Used by tools/ui-language.test.mjs.
 import { createRequire } from "node:module";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const ts = createRequire(join(root, "package.json"))("typescript");

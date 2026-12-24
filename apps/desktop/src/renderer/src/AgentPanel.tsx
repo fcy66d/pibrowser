@@ -1,6 +1,7 @@
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { DEFAULT_AGENT_MODE, MAX_PROMPT_IMAGES, MAX_PROMPT_REFERENCES, type AgentMode, type AgentState, type AreaCaptureResult, type ConversationDetail, type ModelSelectionUpdate, type ProjectRef, type PromptImage, type PromptReference, type TabSummary } from "../../shared/ipc";
 import { t } from "./ui-text";
+import { IS_MAC } from "./platform";
 import { resolveInput } from "../../shared/address";
 import { copyText, Markdown } from "./Markdown";
 import { Composer, segmentsHtml, segmentsMarkup, type ComposerHandle, type ComposerImage, type ComposerKeyContext, type ComposerReference, type ComposerValue } from "./Composer";
@@ -15,6 +16,14 @@ import { UserImages } from "./UserImages";
 import productLogo from "./assets/product-logo.png";
 
 const SEARCH_MODIFIER = navigator.platform.startsWith("Mac") ? "Meta" : "Control";
+/** Where a deliverable card reveals its file: Finder on macOS, the folder manager elsewhere. */
+const REVEAL_ACTION = IS_MAC ? t("在 Finder 中显示", "Show in Finder") : t("在文件夹中显示", "Show in folder");
+const revealCardLabel = (name: string) => IS_MAC
+  ? t(`在 Finder 中显示 ${name}`, `Show ${name} in Finder`)
+  : t(`在文件夹中显示 ${name}`, `Show ${name} in folder`);
+const revealFailedText = (name: string) => IS_MAC
+  ? t(`无法在 Finder 中显示 ${name}，请检查文件是否仍存在。`, `Could not show ${name} in Finder. Check that the file still exists.`)
+  : t(`无法在文件夹中显示 ${name}，请检查文件是否仍存在。`, `Could not show ${name} in folder. Check that the file still exists.`);
 const SEARCH_SUGGEST_DELAY_MS = 250;
 /** How long the chat-mode "still generating" hint stays in the status row (Tabbit's transient toast). */
 const BUSY_HINT_MS = 3_000;
@@ -604,7 +613,8 @@ export const AgentPanel = forwardRef<
     const element = listRef.current;
     if (!element) return;
     element.focus({ preventScroll: true });
-    element.scrollTo({ top: element.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    // Intermediate animation frames look like scrolling away from the tail to onScroll.
+    element.scrollTo({ top: element.scrollHeight, behavior: "instant" });
     atBottomRef.current = true;
     setAtBottom(true);
   };
@@ -1548,12 +1558,12 @@ export const AgentPanel = forwardRef<
       case "file":
         return (
           <div key={entry.key} className="entry file">
-            <button className="file-card" title={entry.path} aria-label={`在 Finder 中显示 ${entry.text}`} onClick={() => entry.path && void window.piBrowser.agent.reveal(entry.path).catch(() => {
-              if (mounted.current) setActionError(`无法在 Finder 中显示 ${entry.text}，请检查文件是否仍存在。`);
+            <button className="file-card" title={entry.path} aria-label={revealCardLabel(entry.text)} onClick={() => entry.path && void window.piBrowser.agent.reveal(entry.path).catch(() => {
+              if (mounted.current) setActionError(revealFailedText(entry.text));
             })}>
               <span className="file-badge">{fileBadge(entry.text)}</span>
               <span className="file-name">{entry.text}</span>
-              <span className="file-action">在 Finder 中显示</span>
+              <span className="file-action">{REVEAL_ACTION}</span>
             </button>
           </div>
         );
@@ -1820,8 +1830,8 @@ export const AgentPanel = forwardRef<
           <img ref={markRef} src={productLogo} alt="" width="72" height="72" />
         </div> : null}
         {statusText ? (
-          <div className="agent-status-row">
-            <span className="agent-status" role="status" aria-atomic="true">
+          <div className="agent-status-row" role="status" aria-atomic="true">
+            <span className="agent-status">
               {showRunningDot ? <span className="agent-status-dot" aria-hidden="true" /> : null}
               {statusText}
             </span>
@@ -2044,7 +2054,14 @@ export const AgentPanel = forwardRef<
               ) : null}
             </div>
             <div className="bar-right">
-              <ModelSwitcher id="agent-model-switcher" view={modelView} onOpenSettings={onOpenSettings} onSave={onModelSave} onError={setActionError} />
+              <ModelSwitcher
+                id="agent-model-switcher"
+                view={modelView}
+                disabled={running}
+                onOpenSettings={onOpenSettings}
+                onSave={onModelSave}
+                onError={setActionError}
+              />
               {contextUsage || usage.input + usage.output > 0 ? (
                 <span className="bar-pill static" role="img" tabIndex={0} title={tokenUsageText} aria-label={tokenUsageText}>
                   <span className="token-meter" aria-hidden="true" key={activeId}>

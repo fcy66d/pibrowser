@@ -1,6 +1,6 @@
 # 评测取证与对标方法论（PI 浏览器 vs 参考产品）
 
-- 版本：v3.4（2026-12-23，文档修订号，与用例集版本号各自独立）
+- 版本：v3.5（2026-12-24，文档修订号，与用例集版本号各自独立）
 - 用途：对 PI 浏览器与参考产品（对标浏览器）做能力、速度、轮次对比评测时，**先定义证据从哪来、可信到什么程度，再跑数字**。本文沉淀 2026-12-09/10 全量对比实测（28 用例）中验证过与踩过坑的取证方式。
 - 不适用：不需要跨产品对比的单侧自测（PI 浏览器本身只读原生日志即可）；参考产品不开放本机运行或流量不可见时，相关指标降级为「不可比」。
 
@@ -143,6 +143,9 @@ open -na "<App>.app" --args --remote-debugging-port=9333 \
 75. **Tabbit 默认模型漂移（2026-12-23）**：Tabbit `Preferences.tabbit.local_agent.model` 被日常使用改为 minimax-m4，与评测对齐的 deepseek-flash 不一致。开跑前每日核对默认模型；wire 抽取时按请求体验证模型（本轮 311/311 POST 均为 deepseek-flash 已核验）。
 76. **wire function_call 统计必须按 `output_item.added` 事件过滤（2026-12-23）**：全文匹配 `"type":"function_call"` 会把 `response.completed` 汇总输出与重复出现的工具定义计入，得到约 3 倍计数（实测 832 vs 真值 284）；必须按 SSE `response.output_item.added` 事件且 `item.type=="function_call"` 过滤，与驱动 toolCalls 逐例对齐验证。
 77. **wire 用例分割标记须唯一（2026-12-23）**：按 prompt 前 24 字符做逐例分割标记会碰撞：c2/c24 前缀同为「打开 https://en.wikipedia.org/w」，c3 prompt 不足 24 字符产生空标记匹配所有请求。分割标记须取 prompt 内唯一中段子串，或用驱动的起止索引手工复核边界。
+78. **B 线 `seconds` 三侧不可比，统一用命令跨度（2026-12-24）**：补充坑 70。同一天三侧子 Agent 的记录方式不同：PIB 侧把 `diagnose`+`nodejs`+`finish`+`diagnose` 放进同一次 bash 调用串行执行，`seconds` 等于命令跨度（c28 报 0.5s、跨度 0.7s，不含 Agent 思考）；ego 侧自报 `seconds` 只算脚本内时长（c28 报 0.6s，但 commands 首末时间戳跨度 6.9s，间隔是子 Agent 轮间思考）；Tabbit 侧含子 Agent 思考与 CLI 启动。报告须把「字段 `seconds`」与「命令跨度（`commands` 首条 `startedAt` 到末条 `startedAt + durationMs`）」分列，三侧耗时对比只用命令跨度，并注明不含首条命令前的思考时间与记录方式差异。
+79. **隔离 tree 无 `.git`，版本归属要用文件 diff 实证（2026-12-24）**：评测期间其他会话会继续向仓库提交（本轮 02:04 用 `git archive` 建 tree 于 `cb43e9e`，02:08–02:21 仓库前进到 `402ba3d`）。报告不能拿运行结束后的 `git rev-parse HEAD` 当被测版本；确认 tree 来源提交要用 `git show <commit>:<path>` 与 tree 对应文件做 diff（如 `apps/desktop/src/main/cli-install.ts`），并用 `git log --format='%h %ci %s'` 核对该提交是否早于 tree 创建时刻。
+80. **Wikipedia 污染下 PIB 的 c2 通过是 bash 旁路，不是浏览器通道（2026-12-24）**：wiki 连续多日 DNS 污染，PIB 侧 c2 用 17 次工具（`browser_js` 8 + `bash` 9）耗时 400s，最终靠 `curl` 走 `r.jina.ai`/`api.allorigins.win`/`api.codetabs.com` 等第三方代理与直连 IP 拿到页面文本，判定 PASS 但文案读取通道不是浏览器（坑 18 的又一实例）。报告归因时须写明该例是环境故障下的绕行，不能作为浏览器读页能力的正向证据。
 
 ## 6. 机制化工具（2026-12-11 落地，驱动的内置能力）
 
@@ -153,6 +156,7 @@ open -na "<App>.app" --args --remote-debugging-port=9333 \
 - **effect 声明门观测（PI 浏览器单侧诊断指标）**：`piBrowserSessionMetrics` 同时统计 `browserJsRuns`（browser_js 中 action 缺省或为 run 的调用，即必须声明 effect 的路径）与 `effectMissing`（其中未携带 effect: read/mutate 的调用数）；每用例记录落 `browserJsRuns`/`effectMissing`，汇总行与 aggregateRun 均携带，漏传率 = effectMissing/browserJsRuns。用途：观测各模型漏传 `effect` 被 fail-loud 门拒绝的频率，为主提示词或工具 schema 是否需要另行强化提供数字依据（参照产品 ADR 0018 第 5 条；effect 门不设默认值是故意的安全决策，不因漏传率高低而改变）。注意这是 PI 浏览器单侧指标，参考产品侧无对应字段，不进入跨产品对比。
 - **失败证据快照**：任一用例 FAIL 时自动落 `evaluation/evidence/runs/<跑次名>/failures/<case>.json`：原始 record、代理侧 trace（session 文件路径、uiTools）、开放页面 URL、交付目录文件清单（Tabbit 侧另有 session 目录清单与 checker 搜索过的候选路径）。目的：把坑 7 的「能力失败 vs 判定口径错配」区分变成离线可判，不必重跑。快照不复制 wire body（坑 6 红线）。
 - **断点续跑**：`--out FILE` 固定跑次文件；被杀后 `--resume FILE` 续跑，已记录用例跳过（截断的末行容忍）；`--force` 全量重跑（历史行仍保留在文件里）。
+- **DOCX 调研的公网前置检查**：`c18` 从 Chromium、Mozilla MDN 和 WebKit 官方页面取证。PI 浏览器侧先探测 Chromium 的 Blink 发布公告。直连失败时用 PIB 临时标签页复核，以识别仅浏览器可用的系统代理。两处探测都失败时记录 `BLOCKED` 和 `blockedBy: "external-source"`，继续运行其他用例，续跑时重新检查该用例。DOCX 文件生成由 `tools/agent-prompt-e2e.test.mjs` 中的本地会话测试独立覆盖。
 - **就绪探针与自动拉起**：`run-pibrowser.mjs --launch`：先按 debug-port 文件与全部 Electron 监听端口探测壳 UI（避免与他人实例冲突、port 文件陈旧时不再盲目 spawn），无健康实例才 `pnpm dev`，含「0 页面闪退重试一次」与就绪超时报错；日志落 `/tmp/pibrowser-dev-eval.log`。
 - **mitm 守卫**：`run-tabbit.mjs` 启动时检查 8080（`--mitm-port` 可改）：在听的 mitmdump 直接复用（抓包已开）；陌生进程占用则报错不杀；无抓包时 toolCalls/contaminated 口径缺失并在汇总提示。
 
@@ -196,7 +200,7 @@ node evaluation/harness/ledger.mjs show
 3. 单个用例的差值只用于归因，不单独构成判定：3 轮下，单个用例靠偶然越过自身波动是常态（模拟中每天约有 80% 的概率出现至少一个这样的用例）。
 4. 每例只有 1 轮通过时无法估计波动，无变化判定记为 `unreliable`。
 5. 判定共四种：`improved`、`no_change`、`regressed`、`unreliable`。
-6. 被标记为上下文污染的跑次不参与判定，与能力对比剔除污染跑次的口径一致。
+6. 上下文污染、驱动中断和公网依赖受阻的记录保留在跑次文件中，台账统计使用其余已执行的用例。对比结果时单列受阻的用例和原因。
 
 `ledger.mjs add` 默认按上述规则自动判定；`--status` 只用于人工改判，并在改动描述里写明原因。
 
@@ -248,3 +252,4 @@ node evaluation/harness/ledger.mjs show
 - 2026-12-21 v3.2：新增坑 62–65（c86 checker 对「解释中提及被排除项」误伤并修复；`findPiBrowserSession` 只匹配首个 user 消息修复坑 63；驱动跑次须带 `PI_BROWSER_USER_DATA`；用例集 v3.3 滚动执行与规则张力）。`run-pibrowser.mjs`/`run-tabbit.mjs` 新增 c82–c86 CHECKS，`lib.mjs` 修会话匹配并补单测。来源：cases v3.3 夜间全量（双侧原判 19/20，c86 经离线复核改判后均 20/20）+ cli-cases v1.5 三侧 CLI（均 19/20，唯一未过为 c51 handoff）。属评测器改动，下一轮产品侧跑次前先重建基线（本轮末尾已跑 pinned 13 例 ×3，台账 L-018）。
 - 2026-12-22 v3.3：新增坑 66–71（v3.4 再滚动与规则张力；驱动必须后台化且两侧串行、`--out` 追加写；Tabbit 200KB wire 截断的时间窗归属；Wikipedia DNS 污染环境故障与全量/本地子集两套口径；B 线墙钟含子 Agent 思考间隙；B 线三侧记录 schema 偏差）。`run-pibrowser.mjs` 新增 c87–c91 CHECKS（本地 `run-tabbit.mjs` 同步），与 cases v3.4/cli-cases v1.6 滚动同步。来源：cases v3.4 夜间全量（PIB 19/20：c24 环境；Tabbit 20/20，c24 走镜像）+ cli-cases v1.6 三侧 CLI（均 18/20：c2 环境、c51 handoff，本地能力 18/18）。本轮无产品 P0/P1 落码，未改产品代码，也未新增 `ledger.tsv`/`cli-ledger.tsv` 行（Wikipedia 不可达使 pinned 含 c2/c24 不稳定，待网络恢复后、下一轮产品改动前先重建基线）。属评测器改动，与产品优化分开提交。
 - 2026-12-23 v3.4：新增坑 72–77（CLI endpoint 误连用户日常实例：env 不跨 bash 调用持久 + 默认回退 + diagnose 无法区分实例，须逐命令内联 env 并用 endpoint.json browserPid 核对；主 Agent 给子 Agent 的用例文本必须原样复制；子 Agent ok 初判口径需显式约定；Tabbit 默认模型漂移每日核对；wire function_call 按 output_item.added 过滤；wire 用例分割标记须唯一）。`run-pibrowser.mjs` 新增 c92–c96 CHECKS（本地 `run-tabbit.mjs` 同步），与 cases v3.5/cli-cases v1.7 滚动同步。来源：cases v3.5 夜间全量（PIB 20/20，c92 修正判定口径后补跑；Tabbit 20/20；Wikipedia 三例 DNS 污染双侧一致）+ cli-cases v1.7 三侧 CLI（PIB 17/20 严格口径 + c57 effect 语义、c51 handoff、c2 网络；Tabbit 19/20；ego 18/20）。本轮无产品 P0/P1 落码，未新增 `ledger.tsv`/`cli-ledger.tsv` 行（沿用 v3.3 先例：B 线 P1 项待下一轮统一落码并做 CLI 台账前后对比；Wikipedia 污染使 pinned 仍不稳定，待网络恢复后、下一轮产品改动前先重建基线）。属评测器改动，与产品优化分开提交。
+- 2026-12-24 v3.5：新增坑 78–80（B 线 `seconds` 三侧口径不同，统一用 commands 首末时间戳算命令跨度对比；隔离 tree 无 `.git`，被测版本须用文件 diff 实证而非运行结束 HEAD；Wikipedia 污染下 PIB c2 靠 bash 第三方代理旁路通过，非浏览器通道）。来源：cases v3.7 / cli-cases v1.8 夜间全量（PIB 20/20、Tabbit 19/20（c51 声称已发布）、CLI 三侧 c2 均环境受阻）。本轮无产品落码，未新增 `ledger.tsv`/`cli-ledger.tsv` 行（沿用 v3.3/v3.4 先例；Wikipedia 污染使 pinned 仍不稳定，待网络恢复后、下一轮产品改动前先重建基线）。属评测器修改，与产品优化分开提交。
